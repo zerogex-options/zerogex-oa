@@ -74,6 +74,13 @@ Three things limit how many symbols you can carry. The split fixes the first.
   `engine_box_handoffs` table. `make engine-takeover` on the other box refuses
   unless the newest row says released. Taking over without releasing first is
   refused, not discovered at the open.
+- **The same code and settings on both sides.** Each handoff row also records
+  the box's git commit and a fingerprint of its `.env`. `make engine-takeover`
+  refuses to start code or a `.env` that differ from what the engines last ran,
+  and says which box to `make pull` or what to copy. Without this, an engine
+  box prepared on a Tuesday would start Tuesday's code on Saturday, quietly
+  undoing every fix deployed in between. `make engine-release` also checks it
+  can write that record before it stops anything.
 - **Marker files.** `/etc/zerogex/engines.disabled` on a box means "the
   engines do not run here". With it, a guard added to every engine unit
   refuses to start (so a habitual `make ingestion-restart` on the wrong box
@@ -83,9 +90,9 @@ Three things limit how many symbols you can carry. The split fixes the first.
   and would run twice), and `deploy.sh` installs only the base system there.
 - **Dry runs.** Every engine command prints its plan and changes nothing
   unless you add `CONFIRM=yes`.
-- **Nothing changes on today's server until you run a command.** Merging the
-  branch adds files and one empty table. With no marker files, every make
-  target, the watchdog and the capacity check behave exactly as they do now.
+- **Nothing changes on today's server until you run a command.** The tooling
+  adds files and one small table. With no marker files, every make target, the
+  watchdog and the capacity check behave exactly as they do now.
 
 `make engine-status` shows all of it on either box, and exits non-zero if it
 finds anything unsafe (engines running on a box marked off, scheduled jobs
@@ -130,21 +137,31 @@ aws rds describe-db-instances --db-instance-identifier $RDS_ID \
 
 In the RDS console, open the database's **Monitoring** tab and read
 **CPUUtilization** for the session. Write down the instance class, whether it
-is Multi-AZ, and the afternoon CPU. If Performance Insights is off, turn it on
-(Modify, Performance Insights, the free 7-day retention, Apply immediately; it
-needs no restart): after the move it shows the database's load per engine.
+is Multi-AZ, and the afternoon CPU.
+
+Then switch on **Database Insights** if it is off. AWS retired the old
+Performance Insights console on 2026-07-31 and moved it here. Standard mode
+keeps 7 days at no charge and causes no downtime: in the RDS console,
+Databases, the instance, **Modify**, the **Database Insights** section,
+**Standard**, tick **Enable Performance Insights** with the 7-day retention,
+Continue, **Apply immediately**, Modify DB instance. It shows what loads the
+database, by wait and by query. The engines' sessions carry their unit names
+(`PGAPPNAME`), which `make capacity-check` reads.
 
 ## Step 2. Merge and pull (a weekday evening, no restart)
 
-Merge `claude/cool-babbage-wj8svd` into `release` in zerogex-oa. There is
-nothing to merge in zerogex-web. Then, on today's server:
+Merge `claude/jolly-archimedes-j9deur` into `release` in zerogex-oa. It adds
+the code and `.env` check above; the rest of the engine box tooling has been in
+`release` since 2026-11-15. There is nothing to merge in zerogex-web. Then, on
+today's server:
 
 ```bash
 cd ~/zerogex-oa && make pull
 ```
 
-`make pull` applies the schema, which adds the empty `engine_box_handoffs`
-table. Nothing restarts. The running pieces that read changed files (the
+`make pull` applies the schema, which creates the empty `engine_box_handoffs`
+table with its two newest columns (or adds those two, if an earlier pull
+created the table). Nothing restarts. The running pieces that read changed files (the
 liveness watchdog's script every minute, and the Makefile when a timer calls
 it) behave exactly as before while no marker file exists. Check:
 
@@ -297,20 +314,45 @@ make engine-status
 You want `Role: ENGINE BOX, engines switched OFF`, every engine `yes
 disabled inactive yes`, the Theta Terminal jar, `creds.txt` and java present,
 and `No unsafe state found.` Run `make engine-status` on today's server too:
-the two **fingerprints** of the symbol lists must match. If they do not, copy
-`.env` again (step 4).
+the symbol-list **fingerprint**, the **commit** line and the **`.env`
+fingerprint** must match. If the fingerprints do not, copy `.env` again (step
+4); if the commits do not, `make pull` on the box that is behind.
 
 Optional, if you want the engine box's capacity check to time the API too:
 allow port 8000 from the engine box on today's server (its security group, and
 `sudo ufw allow from <engine private IP> to any port 8000`), then set
-`CAPACITY_CHECK_API_BASE=http://<web private IP>:8000` in the engine box's
-`.env`. Without it the check skips the API timing there, which is fine: the
-API's latency is now the web box's business.
+`CAPACITY_CHECK_API_BASE=http://<web private IP>:8000` in the **web box's**
+`.env` and copy `.env` to the engine box again. `.env` has one source, and
+the takeover refuses a `.env` that differs from the web box's; the web box's
+own check then times its API over that address, which works the same. Without
+it the check skips the API timing on the engine box, which is fine: the API's
+latency is now the web box's business.
 
 ## Step 6. Cutover (a Saturday)
 
 Saturday, any time. Nothing flows: the engines sleep until Monday and futures
 are closed until Sunday 18:00 ET. The website and API keep running throughout.
+
+**First, line the two boxes up.** The engine box runs whatever code and `.env`
+it has, so bring it level with the web box before anything moves. On today's
+server:
+
+```bash
+cd ~/zerogex-oa && make pull
+```
+
+If it lists changes under `src/`, run `make services-restart` as after any
+deploy (invisible on a Saturday). On the engine box:
+
+```bash
+cd ~/zerogex-oa && make pull
+```
+
+And from your workstation, copy `.env` again (the command in step 4). If
+either pull changed `pyproject.toml`, reinstall the packages on that box:
+`cd ~/zerogex-oa && venv/bin/pip install -e ".[all]"`. Then `make
+engine-status` on both: the commit line and both fingerprints must match. The
+takeover checks this too, and refuses with the fix if they do not.
 
 **On today's server (the web box):**
 
@@ -340,7 +382,10 @@ make engine-takeover
 make engine-takeover CONFIRM=yes
 ```
 
-The first should say `the engines were released by <web box> at <time>`. The
+The first should say `the engines were released by <web box> at <time>`,
+`same code as the engines last ran` and `same .env as the engines last ran`.
+If it says `Different code` or `Different .env` instead, it changed nothing
+and prints the fix (pull on the box that is behind, or copy `.env` again). The
 second removes the off marker and starts, in order, the terminal, ingestion,
 analytics, signals, wall alerts and anything else that ran on the web box,
 checking each stays up, then records the takeover. If one does not come up it
@@ -430,6 +475,11 @@ make engine-takeover CONFIRM=yes
 On a weekend this is invisible. During a session the live feed gaps for a
 minute or two while the terminal logs in, the same as a restart.
 
+The takeover compares code and `.env` here too. If the web box's code differs
+from what the engines ran, it refuses and says which box to `make pull` (a
+minute, during a session). A different `.env` only warns on the web box, since
+its `.env` is the source.
+
 If the engine box has died and cannot release, first make sure it is really
 stopped (EC2 console: stopped or terminated), then on the web box:
 
@@ -438,7 +488,8 @@ make engine-takeover CONFIRM=yes FORCE=yes
 ```
 
 Never use `FORCE=yes` while the other box might still be running its
-terminal: the two would knock each other off the feed.
+terminal: the two would knock each other off the feed. `FORCE=yes` also turns
+the code and `.env` refusal into a warning, so read what it prints.
 
 ## After the move: what changes day to day
 
@@ -448,7 +499,10 @@ terminal: the two would knock each other off the feed.
   `make services-restart` on each box: on the engine box it restarts
   ingestion, analytics and signals, one at a time and health-checked; on the
   web box, only the API. `make wall-alerts-restart` on the engine box after a
-  change under `src/alerts/`, as before.
+  change under `src/alerts/`, as before. `make engine-status` on each box
+  prints its commit; the two lines must match. If a pull changes
+  `pyproject.toml`, reinstall the packages on each box before restarting:
+  `cd ~/zerogex-oa && venv/bin/pip install -e ".[all]"`.
 - **`.env` has one source: the web box.** Make every change there, then copy
   the whole file to the engine box and restart what reads it on each box:
 
@@ -458,7 +512,8 @@ terminal: the two would knock each other off the feed.
 
   Both boxes need the same symbol lists: the engines ingest and model from
   them, and the web box's API and scheduled jobs read them too. `make
-  engine-status` prints a fingerprint of every symbol list; they must match.
+  engine-status` prints a fingerprint of every symbol list and one of the
+  whole `.env`; both must match.
 - **Adding a stock** (`mag7_rollout.md`): `make stock-env-add` on the web box,
   copy `.env` to the engine box, `make services-restart-ingest-analytics` on
   the engine box (the web box now refuses it), `sudo systemctl restart

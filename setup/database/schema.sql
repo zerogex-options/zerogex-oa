@@ -3999,3 +3999,11 @@ CREATE TABLE IF NOT EXISTS engine_box_handoffs (
     action  TEXT NOT NULL CHECK (action IN ('released', 'took_over')),
     units   TEXT
 );
+-- What the engines ran on the box that wrote the row: its git commit and a
+-- fingerprint of its .env. `make engine-takeover` refuses to start different
+-- code or settings, so a box prepared days before the cutover cannot quietly
+-- undo the fixes deployed since. Written only by deploy/engine_box.sh, which
+-- checks for both columns first, so no service restart depends on them. Empty
+-- on rows written before they existed.
+ALTER TABLE engine_box_handoffs ADD COLUMN IF NOT EXISTS code_commit TEXT;
+ALTER TABLE engine_box_handoffs ADD COLUMN IF NOT EXISTS env_fingerprint TEXT;

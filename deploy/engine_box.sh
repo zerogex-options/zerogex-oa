@@ -40,6 +40,12 @@
 # appends 'released', and takeover refuses unless the newest row is a
 # 'released' (or this box already holds the engines). Taking the engines over
 # without releasing them first is refused, not discovered at the open.
+#
+# Each row also records the box's git commit and a fingerprint of its .env, and
+# takeover refuses to start code or settings that differ from what the engines
+# last ran. A box prepared on a Tuesday and taken over on Saturday would
+# otherwise start Tuesday's code and .env, quietly undoing every fix deployed in
+# between.
 # =============================================================================
 
 set -uo pipefail
@@ -63,6 +69,9 @@ SETTLE_SECONDS="${ZGX_SETTLE_SECONDS:-5}"
 THETA_SETTLE_SECONDS="${ZGX_THETA_SETTLE_SECONDS:-20}"
 BOX_NAME="${ZGX_HOSTNAME:-$(hostname 2>/dev/null || echo unknown)}"
 BOX_ADDRS="${ZGX_ADDRS-$(hostname -I 2>/dev/null || true)}"
+# The checkout whose commit says what code this box runs.
+GIT_CHECKOUT="${ZGX_GIT_DIR:-$APP_DIR}"
+BOX_COMMIT="$(git -C "$GIT_CHECKOUT" rev-parse --verify -q HEAD 2>/dev/null || true)"
 
 ENGINES_DISABLED="$MARKER_DIR/engines.disabled"
 ENGINE_BOX="$MARKER_DIR/engine-box"
@@ -134,6 +143,15 @@ symbol_lines() {
         | sed 's/^export //' | LC_ALL=C sort -u
 }
 
+# A fingerprint of the whole .env, which has one source (the web box) and is
+# copied whole to the engine box. Every line but comments and blank ones, with
+# trailing spaces trimmed, in order, since the last assignment wins. Twelve
+# characters of a hash tell two copies apart and say nothing about the secrets.
+env_fingerprint() {
+    [ -f "$ENV_FILE" ] || return 0
+    sed 's/[[:space:]]*$//' "$ENV_FILE" | grep -vE '^[[:space:]]*(#|$)' | sha256sum | cut -c1-12
+}
+
 # --- database -------------------------------------------------------------------
 
 # psql_q SQL: rows on stdout, unaligned and tuples-only. Non-zero on any error.
@@ -158,22 +176,43 @@ psql_q() {
 # Only letters, digits and . _ : , - survive into SQL literals.
 sql_safe() { printf '%s' "$1" | tr -cd 'A-Za-z0-9._:,-'; }
 
-handoff_table_exists() {
-    [ "$(psql_q "SELECT to_regclass('public.engine_box_handoffs') IS NOT NULL" | tr -d '[:space:]')" = "t" ]
+# Whether engine_box_handoffs is there with every column this script writes.
+# make schema-apply on the web box creates the table and adds the columns.
+handoff_table_ready() {
+    [ "$(psql_q "SELECT count(*) = 2 FROM information_schema.columns
+                 WHERE table_schema = 'public' AND table_name = 'engine_box_handoffs'
+                   AND column_name IN ('code_commit', 'env_fingerprint')" | tr -d '[:space:]')" = "t" ]
 }
 
-# The newest handoff row as action|host|address|units|when, or nothing.
+# The newest handoff row as action|host|address|units|when|commit|env, or
+# nothing. Rows from before the commit and .env columns end in two empty fields.
 newest_handoff() {
     psql_q "SELECT action || '|' || host || '|' || coalesce(address, '') || '|' || coalesce(units, '')
                    || '|' || to_char(at AT TIME ZONE 'America/New_York', 'YYYY-MM-DD HH24:MI') || ' ET'
+                   || '|' || coalesce(code_commit, '') || '|' || coalesce(env_fingerprint, '')
             FROM engine_box_handoffs ORDER BY id DESC LIMIT 1"
 }
 
 record_handoff() {  # record_handoff ACTION UNITS(comma list)
     local action="$1" units="$2"
-    psql_q "INSERT INTO engine_box_handoffs (host, address, action, units)
-            VALUES ('$(sql_safe "$BOX_NAME")', '$(sql_safe "$(first_addr)")', '$action', '$(sql_safe "$units")')" \
+    psql_q "INSERT INTO engine_box_handoffs (host, address, action, units, code_commit, env_fingerprint)
+            VALUES ('$(sql_safe "$BOX_NAME")', '$(sql_safe "$(first_addr)")', '$action', '$(sql_safe "$units")',
+                    '$(sql_safe "$BOX_COMMIT")', '$(sql_safe "$(env_fingerprint)")')" \
         >/dev/null
+}
+
+# The units of this box's own release, when that is the newest handoff. A second
+# release from the same box finds the engines already off, and without this it
+# would record only the required set, leaving wall alerts out of the takeover.
+units_released_here_before() {
+    local row a h ad u
+    row="$(newest_handoff)"
+    [ -n "$row" ] || return 0
+    IFS='|' read -r a h ad u _ <<<"$row"
+    if [ "$a" = "released" ] && is_this_box "$h" "$ad"; then
+        printf '%s' "$u"
+    fi
+    return 0
 }
 
 # shellcheck disable=SC2086  # split the address list on purpose
@@ -303,6 +342,81 @@ install_engine_dropins() {
 
 daemon_reload() { $SUDO "$SYSTEMCTL" daemon-reload; }
 
+# --- code and settings ------------------------------------------------------------
+
+# This box's commit for people: the first 12 characters (the same on every
+# clone, unlike git's own short form), its date and its subject.
+commit_line() {
+    if [ -z "$BOX_COMMIT" ]; then
+        printf 'unknown (no git checkout at %s)' "$GIT_CHECKOUT"
+        return
+    fi
+    printf '%s  %s' "${BOX_COMMIT:0:12}" \
+        "$(git -C "$GIT_CHECKOUT" log -1 --format='%cd  %s' --date=format:'%Y-%m-%d %H:%M' 2>/dev/null)"
+}
+
+# Whether this box's checkout is behind COMMIT: COMMIT is newer, or this box
+# has not fetched it, which is what being behind looks like from here.
+this_box_is_behind() {
+    git -C "$GIT_CHECKOUT" cat-file -e "$1^{commit}" 2>/dev/null || return 0
+    git -C "$GIT_CHECKOUT" merge-base --is-ancestor "$BOX_COMMIT" "$1" 2>/dev/null
+}
+
+report_or_warn() {  # report_or_warn FORCE MESSAGE
+    if [ "$1" = "1" ]; then warn "FORCE: $2"; else bad "$2"; fi
+}
+
+# The engines must start on the code and settings they last ran with, as
+# recorded by the box that released them (or, with FORCE, the dead box that
+# last took them). Refuses on a difference; FORCE warns instead. A record from
+# before this check names neither, and passes with a warning.
+#
+# A different .env refuses only on the engine box: the web box's .env is the
+# source, so the web box taking the engines back with it is the fix, not a fault.
+check_same_code_and_env() {  # check_same_code_and_env FORCE HOST COMMIT ENVFP
+    local force="$1" host="$2" commit="$3" envfp="$4" mine_env diffs=0
+    if [ -z "$commit" ] && [ -z "$envfp" ]; then
+        warn "The record names no commit or .env fingerprint (it predates that check)."
+        warn "Compare make engine-status on both boxes: the commit and fingerprints must match."
+        return 0
+    fi
+    if [ -z "$commit" ]; then
+        warn "The record names no commit, so the code is not compared."
+    elif [ -z "$BOX_COMMIT" ]; then
+        warn "Cannot read this box's git commit, so the code is not compared."
+    elif [ "$commit" = "$BOX_COMMIT" ]; then
+        ok "same code as the engines last ran on $host (${commit:0:12})"
+    else
+        diffs=$((diffs + 1))
+        report_or_warn "$force" "Different code: this box is on ${BOX_COMMIT:0:12}, the engines last ran ${commit:0:12} on $host."
+        if [ "$force" = "1" ]; then
+            :  # forcing past a dead box: advice to go and pull there is noise
+        elif this_box_is_behind "$commit"; then
+            say "    This box is behind. Here: make pull, then rerun this."
+        else
+            say "    $host is behind. There: make pull, then make engine-release CONFIRM=yes"
+            say "    again (it records the new commit). Then rerun this here."
+        fi
+    fi
+    mine_env="$(env_fingerprint)"
+    if [ -z "$envfp" ]; then
+        warn "The record names no .env fingerprint, so .env is not compared."
+    elif [ "$envfp" = "$mine_env" ]; then
+        ok "same .env as the engines last ran on $host ($envfp)"
+    elif [ -e "$ENGINE_BOX" ]; then
+        diffs=$((diffs + 1))
+        report_or_warn "$force" "Different .env: ${mine_env:-none} here, $envfp where the engines last ran ($host)."
+        say "    Copy .env from the web box again ($RUNBOOK, step 4), then rerun this."
+    else
+        warn ".env differs from the one the engines last ran with on $host ($envfp, here ${mine_env:-none})."
+        warn "This box's .env is the source, so the engines start with it here. Copy it to $host too."
+    fi
+    if [ "$diffs" -gt 0 ] && [ "$force" != "1" ]; then
+        die "Starting different code or settings would change what the engines do. Nothing changed."
+    fi
+    return 0
+}
+
 # --- status -----------------------------------------------------------------------
 
 role_line() {
@@ -381,15 +495,19 @@ cmd_status() {
 
     say ""
     say "Database handoff record:"
-    if handoff_table_exists; then
-        local row
+    if handoff_table_ready; then
+        local row h_action h_host h_addr h_units h_when h_commit h_envfp
         row="$(newest_handoff)"
         if [ -z "$row" ]; then
             say "  none yet (no handoff has happened)"
         else
-            IFS='|' read -r h_action h_host h_addr h_units h_when <<<"$row"
+            IFS='|' read -r h_action h_host h_addr h_units h_when h_commit h_envfp <<<"$row"
             say "  newest: $h_action by $h_host ($h_addr) at $h_when"
             [ -n "$h_units" ] && say "  units:  $h_units"
+            if [ -n "$h_commit$h_envfp" ]; then
+                local h_short="${h_commit:0:12}"
+                say "  ran:    commit ${h_short:-none}, .env fingerprint ${h_envfp:-none}"
+            fi
             if [ "$h_action" = "took_over" ] && ! is_this_box "$h_host" "$h_addr" && any_engine_active; then
                 bad "engines are running here, but the database says $h_host took them over"
                 problems=$((problems + 1))
@@ -402,7 +520,7 @@ cmd_status() {
         done < <(engine_sessions)
     else
         say "  unavailable: the database is unreachable from here, or the"
-        say "  engine_box_handoffs table is missing (run make schema-apply on the web box)"
+        say "  engine_box_handoffs table is missing or out of date (run make schema-apply on the web box)"
     fi
 
     say ""
@@ -412,7 +530,12 @@ cmd_status() {
     say "  INGEST_UNDERLYINGS=$(env_get INGEST_UNDERLYINGS)"
     say "  ANALYTICS_UNDERLYINGS=$(env_get ANALYTICS_UNDERLYINGS)"
     say "  fingerprint of every symbol-list line: ${fp:-none}"
-    say "  (compare: run make engine-status on the other box; the fingerprints must match)"
+
+    say ""
+    say "Code and settings on this box (must read the same on both boxes):"
+    say "  commit: $(commit_line)"
+    say "  .env fingerprint: $(env_fingerprint)"
+    say "  (compare: run make engine-status on the other box; these lines must match)"
 
     if [ -e "$ENGINE_BOX" ] || any_engine_active; then
         say ""
@@ -460,7 +583,7 @@ cmd_prepare() {
     if any_engine_active; then
         die "An engine is running on this box. prepare is for a NEW box; to move engines here use release on the other box, then takeover here."
     fi
-    [ -f "$ENV_FILE" ] || die ".env not found at $ENV_FILE. Copy it from the web box first ($RUNBOOK, step 3)."
+    [ -f "$ENV_FILE" ] || die ".env not found at $ENV_FILE. Copy it from the web box first ($RUNBOOK, step 4)."
 
     say "This will:"
     say "  1. mark this box: $ENGINE_BOX and $ENGINES_DISABLED"
@@ -538,7 +661,7 @@ cmd_prepare() {
 
     if [ ! -f "$MARKER_DIR/alert.env" ]; then
         warn "No $MARKER_DIR/alert.env: failure and liveness alerts from this box will only reach its journal."
-        warn "Copy it from the web box ($RUNBOOK, step 3)."
+        warn "Copy it from the web box ($RUNBOOK, step 4)."
     fi
 
     say ""
@@ -564,8 +687,19 @@ cmd_release() {
     say "     (not a restart, not a reboot, not a habitual make ingestion-restart)"
     say "  2. install the guard drop-ins next to the engine units"
     say "  3. stop the engines, last first, and switch them off at boot"
+    local short="${BOX_COMMIT:0:12}"
     say "  4. record the release in the database, so the other box may take over"
+    say "     (with this box's commit, ${short:-unknown}, and .env fingerprint, $(env_fingerprint))"
     say "The API, the website and the scheduled jobs are not touched."
+
+    # The record is what lets the other box take over, so check it can be
+    # written before stopping anything, not after.
+    if ! handoff_table_ready; then
+        say ""
+        bad "Cannot write the handoff record: the database is unreachable from here, or"
+        bad "engine_box_handoffs is missing or out of date (run make schema-apply on the web box)."
+        die "Nothing changed."
+    fi
 
     if [ "$confirm" != "1" ]; then
         say ""
@@ -606,10 +740,15 @@ cmd_release() {
     # Record the units that ran here, so takeover starts the same set there.
     local units="$running"
     if [ -z "$units" ]; then
+        # Released here before, and released again (to record a pull, say).
+        units="$(units_released_here_before)"
+        [ -n "$units" ] && say "Nothing runs here now: recording the set this box released before: ${units//,/ }"
+    fi
+    if [ -z "$units" ]; then
         units="$(join_comma "${REQUIRED_UNITS[@]}")"
         warn "nothing was running here, so the record names the required set: ${units//,/ }"
     fi
-    if handoff_table_exists && record_handoff released "$units"; then
+    if handoff_table_ready && record_handoff released "$units"; then
         ok "release recorded in the database (engine_box_handoffs)"
     else
         bad "Could not record the release in the database."
@@ -626,27 +765,28 @@ cmd_release() {
 
 cmd_takeover() {
     local confirm="$1" force="$2" u units="" row h_action="" h_host="" h_addr="" h_units="" h_when=""
+    local h_commit="" h_envfp=""
     head_line "Take the engines over on: $BOX_NAME"
 
     # Preconditions that do not depend on the other box.
     for u in "${REQUIRED_UNITS[@]}"; do
         installed "$u" || die "$u is not installed here. On a new engine box run make engine-prepare CONFIRM=yes first."
     done
-    [ -f "$THETA_DIR/ThetaTerminalv3.jar" ] || die "Theta Terminal jar missing: $THETA_DIR/ThetaTerminalv3.jar ($RUNBOOK, step 3)"
-    [ -f "$THETA_DIR/creds.txt" ] || die "Theta Terminal credentials missing: $THETA_DIR/creds.txt ($RUNBOOK, step 3)"
+    [ -f "$THETA_DIR/ThetaTerminalv3.jar" ] || die "Theta Terminal jar missing: $THETA_DIR/ThetaTerminalv3.jar ($RUNBOOK, step 4)"
+    [ -f "$THETA_DIR/creds.txt" ] || die "Theta Terminal credentials missing: $THETA_DIR/creds.txt ($RUNBOOK, step 4)"
     command -v java >/dev/null 2>&1 || die "java is not installed ($RUNBOOK, step 4)"
     [ -f "$ENV_FILE" ] || die ".env not found at $ENV_FILE"
 
     # The other box must have released the engines.
-    if ! handoff_table_exists; then
+    if ! handoff_table_ready; then
         if [ "$force" = "1" ]; then
             warn "FORCE: the database handoff record is unavailable; going ahead without it"
         else
-            die "Cannot read the handoff record (database unreachable, or make schema-apply has not created engine_box_handoffs). Nothing changed."
+            die "Cannot read the handoff record (database unreachable, or engine_box_handoffs is missing or out of date: run make schema-apply on the web box). Nothing changed."
         fi
     else
         row="$(newest_handoff)"
-        IFS='|' read -r h_action h_host h_addr h_units h_when <<<"$row"
+        IFS='|' read -r h_action h_host h_addr h_units h_when h_commit h_envfp <<<"$row"
         if [ -z "$row" ]; then
             if [ "$force" = "1" ]; then
                 warn "FORCE: no handoff recorded yet"
@@ -656,12 +796,16 @@ cmd_takeover() {
         elif [ "$h_action" = "released" ]; then
             ok "the engines were released by $h_host at $h_when"
             units="$h_units"
+            check_same_code_and_env "$force" "$h_host" "$h_commit" "$h_envfp"
         elif [ "$h_action" = "took_over" ] && is_this_box "$h_host" "$h_addr"; then
+            # A rerun here after a partial start: same box, and a pull since the
+            # takeover is a deploy, not drift, so nothing to compare.
             ok "this box already holds the engines (since $h_when); starting any that are down"
             units="$h_units"
         elif [ "$force" = "1" ]; then
             warn "FORCE: the database says $h_host took the engines over at $h_when and never released them."
             warn "Only right when that box is dead or stopped."
+            check_same_code_and_env "$force" "$h_host" "$h_commit" "$h_envfp"
         else
             die "The database says $h_host took the engines over at $h_when and has not released them. Run make engine-release CONFIRM=yes there first (or FORCE=yes if that box is dead). Nothing changed."
         fi
@@ -739,7 +883,7 @@ cmd_takeover() {
         ok "$u running"
     done
 
-    if handoff_table_exists && record_handoff took_over "$(join_comma "${start[@]}")"; then
+    if handoff_table_ready && record_handoff took_over "$(join_comma "${start[@]}")"; then
         ok "takeover recorded in the database (engine_box_handoffs)"
     else
         warn "The engines run here, but the takeover could not be recorded in the database."

@@ -10,6 +10,7 @@ the host's systemd, /etc or the database.
 
 from __future__ import annotations
 
+import hashlib
 import os
 import re
 import subprocess
@@ -83,13 +84,13 @@ def read(name):
             return [ln.rstrip("\n") for ln in f if ln.strip()]
     except FileNotFoundError:
         return []
-if "to_regclass" in sql:
+if "information_schema.columns" in sql:
     print("t" if read("table_exists") == ["t"] else "f")
 elif sql.lstrip().startswith("INSERT INTO engine_box_handoffs"):
     vals = re.findall(r"'([^']*)'", sql.split("VALUES", 1)[1])
-    host, addr, action, units = vals
+    host, addr, action, units, commit, envfp = vals
     with open(os.path.join(db, "handoffs"), "a") as f:
-        f.write(f"{action}|{host}|{addr}|{units}|2026-11-21 10:00 ET\n")
+        f.write(f"{action}|{host}|{addr}|{units}|2026-11-21 10:00 ET|{commit}|{envfp}\n")
 elif "FROM engine_box_handoffs" in sql:
     rows = read("handoffs")
     if rows:
@@ -105,6 +106,8 @@ class Box:
         self.root = root
         self.name = name
         self.addr = addr
+        # The checkout whose commit the script reads. None: this repo's own.
+        self.git_dir: Path | None = None
         self.bin = root / "bin"
         self.state = root / "state"
         self.target = root / "systemd"
@@ -167,6 +170,8 @@ class Box:
             ZGX_ADDRS=self.addr,
             ZGX_ALLOW_ROOT="1",
         )
+        if self.git_dir is not None:
+            env["ZGX_GIT_DIR"] = str(self.git_dir)
         return subprocess.run(
             ["bash", str(SCRIPT), *args], env=env, capture_output=True, text=True, timeout=60
         )
@@ -175,6 +180,53 @@ class Box:
 def _exe(path: Path, body: str) -> None:
     path.write_text(body)
     path.chmod(0o755)
+
+
+def _git(*args: str, cwd: Path) -> str:
+    return subprocess.run(
+        ["git", "-c", "user.name=t", "-c", "user.email=t@example.com", *args],
+        cwd=cwd,
+        check=True,
+        capture_output=True,
+        text=True,
+    ).stdout.strip()
+
+
+def _commit(repo: Path, message: str) -> str:
+    (repo / "f").write_text((repo / "f").read_text() + message + "\n")
+    _git("commit", "-q", "-am", message, cwd=repo)
+    return _git("rev-parse", "HEAD", cwd=repo)
+
+
+def _clone(origin: Path, dest: Path) -> Path:
+    _git("clone", "-q", str(origin), str(dest), cwd=origin.parent)
+    return dest
+
+
+def _env_fingerprint(path: Path) -> str:
+    """What the script computes: every line but comments and blank ones,
+    trailing spaces trimmed, in order."""
+    kept = [ln.rstrip() for ln in path.read_text().splitlines()]
+    kept = [ln for ln in kept if ln.strip() and not ln.lstrip().startswith("#")]
+    return hashlib.sha256("".join(ln + "\n" for ln in kept).encode()).hexdigest()[:12]
+
+
+def _this_repos_commit() -> str:
+    head = subprocess.run(
+        ["git", "-C", str(REPO), "rev-parse", "--verify", "-q", "HEAD"],
+        capture_output=True,
+        text=True,
+    )
+    return head.stdout.strip()
+
+
+def _arm_engine_box(box: Box) -> None:
+    """The engine box as prepare leaves it: both markers, every engine installed and off."""
+    for unit in ENGINES:
+        box.install(unit)
+    box.markers.mkdir(parents=True, exist_ok=True)
+    (box.markers / "engines.disabled").write_text("x")
+    (box.markers / "engine-box").write_text("x")
 
 
 @pytest.fixture
@@ -193,6 +245,18 @@ def engine(tmp_path, web):
     box = Box(tmp_path / "engine", "zerogex-engine", "10.0.1.20")
     box.db = web.db
     return box
+
+
+@pytest.fixture
+def origin(tmp_path):
+    """A repository standing in for GitHub, with one commit."""
+    path = tmp_path / "origin"
+    path.mkdir()
+    _git("init", "-q", cwd=path)
+    (path / "f").write_text("first\n")
+    _git("add", "f", cwd=path)
+    _git("commit", "-q", "-m", "first", cwd=path)
+    return path
 
 
 def test_status_on_the_one_box_finds_nothing_unsafe(web):
@@ -227,11 +291,14 @@ def test_release_marks_first_stops_last_first_and_records_the_units(web):
     # The API and the website are not touched.
     assert web.is_active("zerogex-oa-api")
     assert not any("zerogex-oa-api" in c for c in web.calls() if c.startswith(("stop", "disable")))
-    action, host, addr, units, _ = (
+    action, host, addr, units, _when, commit, envfp = (
         web.db.joinpath("handoffs").read_text().splitlines()[-1].split("|")
     )
     assert (action, host, addr) == ("released", "zerogex-web", "10.0.1.10")
     assert units.split(",") == ENGINES
+    # What the engines ran here, so the taking box can refuse anything else.
+    assert commit == _this_repos_commit()
+    assert envfp == _env_fingerprint(web.root / ".env")
 
 
 def test_an_engine_cannot_be_restarted_on_the_released_box(web):
@@ -395,3 +462,200 @@ def test_a_renamed_box_is_still_recognized_by_its_address(web, engine):
     assert result.returncode == 0, result.stdout + result.stderr
     assert "this box already holds the engines" in result.stdout
     assert all(engine.is_active(u) for u in ENGINES)
+
+
+# --- the engines start on the code and .env they last ran ------------------------
+
+
+def test_takeover_refuses_older_code_and_goes_through_once_this_box_pulls(
+    web, engine, origin, tmp_path
+):
+    """Prepared on a Tuesday, a fix deployed Wednesday, the cutover on Saturday:
+    the engine box must not start Tuesday's code."""
+    engine.git_dir = _clone(origin, tmp_path / "engine-checkout")
+    fix = _commit(origin, "wednesday fix")
+    web.git_dir = _clone(origin, tmp_path / "web-checkout")
+    _arm_engine_box(engine)
+    assert web.run("release", "--confirm").returncode == 0
+
+    dry = engine.run("takeover")
+    assert dry.returncode == 1, "the dry run already reports it"
+    assert "Different code" in dry.stdout
+
+    result = engine.run("takeover", "--confirm")
+    assert result.returncode == 1
+    assert f"the engines last ran {fix[:12]} on zerogex-web" in result.stdout
+    assert "This box is behind. Here: make pull, then rerun this." in result.stdout
+    assert "Nothing changed" in result.stdout
+    assert (engine.markers / "engines.disabled").exists()
+    assert not any(engine.is_active(u) for u in ENGINES)
+
+    _git("pull", "--ff-only", "-q", cwd=engine.git_dir)
+    result = engine.run("takeover", "--confirm")
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert f"same code as the engines last ran on zerogex-web ({fix[:12]})" in result.stdout
+    assert all(engine.is_active(u) for u in ENGINES)
+    last = engine.db.joinpath("handoffs").read_text().splitlines()[-1].split("|")
+    assert last[0] == "took_over" and last[5] == fix
+
+
+def test_when_the_releasing_box_is_behind_it_pulls_and_releases_again(
+    web, engine, origin, tmp_path
+):
+    web.git_dir = _clone(origin, tmp_path / "web-checkout")
+    newer = _commit(origin, "merged, not yet on the web box")
+    engine.git_dir = _clone(origin, tmp_path / "engine-checkout")
+    _arm_engine_box(engine)
+    assert web.run("release", "--confirm").returncode == 0
+
+    result = engine.run("takeover", "--confirm")
+    assert result.returncode == 1
+    assert (
+        "zerogex-web is behind. There: make pull, then make engine-release CONFIRM=yes"
+        in result.stdout
+    )
+    assert not any(engine.is_active(u) for u in ENGINES)
+
+    # The web box pulls and releases again. Its engines are already off, and
+    # the second release still names every unit the first one stopped.
+    _git("pull", "--ff-only", "-q", cwd=web.git_dir)
+    again = web.run("release", "--confirm")
+    assert again.returncode == 0, again.stdout + again.stderr
+    assert "required set" not in again.stdout
+    row = web.db.joinpath("handoffs").read_text().splitlines()[-1].split("|")
+    assert row[0] == "released" and row[3].split(",") == ENGINES and row[5] == newer
+
+    result = engine.run("takeover", "--confirm")
+    assert result.returncode == 0, result.stdout + result.stderr
+    started = [c.split()[1] for c in engine.calls() if c.startswith("start ")]
+    assert started == ENGINES
+
+
+def test_force_starts_on_different_code_with_a_warning(web, engine, origin, tmp_path):
+    engine.git_dir = _clone(origin, tmp_path / "engine-checkout")
+    _commit(origin, "newer")
+    web.git_dir = _clone(origin, tmp_path / "web-checkout")
+    _arm_engine_box(engine)
+    assert web.run("release", "--confirm").returncode == 0
+
+    result = engine.run("takeover", "--confirm", "--force")
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert "FORCE: Different code" in result.stdout
+    assert all(engine.is_active(u) for u in ENGINES)
+
+
+def test_the_engine_box_refuses_a_stale_env_until_it_is_copied_again(web, engine):
+    _arm_engine_box(engine)
+    # .env changed on the web box after it was copied to the engine box.
+    (web.root / ".env").write_text((web.root / ".env").read_text() + "THETADATA_POLL_SECONDS=10\n")
+    assert web.run("release", "--confirm").returncode == 0
+
+    result = engine.run("takeover", "--confirm")
+    assert result.returncode == 1
+    assert "Different .env" in result.stdout
+    assert "Copy .env from the web box again" in result.stdout
+    assert not any(engine.is_active(u) for u in ENGINES)
+
+    (engine.root / ".env").write_text((web.root / ".env").read_text())
+    result = engine.run("takeover", "--confirm")
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert "same .env as the engines last ran on zerogex-web" in result.stdout
+
+
+def test_comments_blank_lines_and_trailing_spaces_do_not_count_as_a_different_env(web, engine):
+    _arm_engine_box(engine)
+    assert web.run("release", "--confirm").returncode == 0
+    lines = (web.root / ".env").read_text().splitlines()
+    (engine.root / ".env").write_text(
+        "# copied from the web box\n\n" + "\n".join(ln + "   " for ln in lines) + "\n\n# end\n"
+    )
+    result = engine.run("takeover", "--confirm")
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert "same .env" in result.stdout
+
+
+def test_the_web_box_takes_the_engines_back_with_its_own_env(web, engine):
+    """The web box's .env is the source, so taking the engines back with it
+    is the fix for a drifted engine box, not a fault: a warning, no refusal."""
+    for unit in ENGINES:
+        engine.install(unit, enabled=True, active=True)
+        web.install(unit)
+    engine.markers.mkdir(parents=True)
+    (engine.markers / "engine-box").write_text("x")
+    web.markers.mkdir(parents=True)
+    (web.markers / "engines.disabled").write_text("x")
+    (engine.root / ".env").write_text((engine.root / ".env").read_text() + "DRIFTED=1\n")
+    assert engine.run("release", "--confirm").returncode == 0
+
+    result = web.run("takeover", "--confirm")
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert "This box's .env is the source" in result.stdout
+    assert all(web.is_active(u) for u in ENGINES)
+
+
+def test_a_release_recorded_before_the_check_passes_with_a_warning(web, engine):
+    for unit in ENGINES:
+        engine.install(unit)
+    engine.db.joinpath("handoffs").write_text(
+        "released|zerogex-web|10.0.1.10|" + ",".join(ENGINES) + "|t\n"
+    )
+    result = engine.run("takeover", "--confirm")
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert "predates that check" in result.stdout
+    assert all(engine.is_active(u) for u in ENGINES)
+
+
+def test_a_rerun_on_the_box_holding_the_engines_does_not_compare(engine):
+    """A pull since the takeover is a deploy, not drift."""
+    for unit in ENGINES:
+        engine.install(unit)
+    engine.db.joinpath("handoffs").write_text(
+        "took_over|zerogex-engine|10.0.1.20|"
+        + ",".join(ENGINES)
+        + "|t|"
+        + "0" * 40
+        + "|abcdefabcdef\n"
+    )
+    result = engine.run("takeover", "--confirm")
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert "already holds the engines" in result.stdout
+    assert "Different" not in result.stdout
+
+
+def test_release_refuses_before_stopping_anything_when_it_cannot_record(web):
+    """Without the handoff columns the other box could never take over, so
+    release finds out first, not after the engines are down."""
+    web.db.joinpath("table_exists").write_text("f\n")
+    for args in (("release",), ("release", "--confirm")):
+        result = web.run(*args)
+        assert result.returncode == 1
+        assert "make schema-apply on the web box" in result.stdout
+        assert "Nothing changed" in result.stdout
+    assert not web.markers.exists()
+    assert all(web.is_active(u) and web.is_enabled(u) for u in ENGINES)
+    assert not any(re.match(r"(stop|disable) ", c) for c in web.calls())
+
+
+def test_a_second_release_names_every_unit_the_first_one_stopped(web):
+    assert web.run("release", "--confirm").returncode == 0
+    result = web.run("release", "--confirm")
+    assert result.returncode == 0, result.stdout + result.stderr
+    rows = web.db.joinpath("handoffs").read_text().splitlines()
+    assert len(rows) == 2
+    assert rows[-1].split("|")[3].split(",") == ENGINES
+    assert "required set" not in result.stdout
+
+
+def test_status_shows_this_boxs_commit_and_env_and_what_the_engines_ran(web, origin, tmp_path):
+    web.git_dir = _clone(origin, tmp_path / "web-checkout")
+    head = _git("rev-parse", "HEAD", cwd=web.git_dir)
+    fp = _env_fingerprint(web.root / ".env")
+    result = web.run("status")
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert f"commit: {head[:12]}" in result.stdout
+    assert "first" in result.stdout  # the commit's subject
+    assert f".env fingerprint: {fp}" in result.stdout
+
+    assert web.run("release", "--confirm").returncode == 0
+    result = web.run("status")
+    assert f"ran:    commit {head[:12]}, .env fingerprint {fp}" in result.stdout
