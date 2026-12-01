@@ -156,7 +156,11 @@ bots shelved then were measured with the same bias.
 
 Optional, before a tweak goes live: `make tradeworkz-backtest ARGS="--bots
 <id>"` screens the same bot and structure over history. The harness applies the
-same contract fit and structure override.
+same contract fit and structure override. To compare several settings of one
+bot at once, `make tradeworkz-sweep ARGS="--bot <id> --grid <grid>"` replays
+them together and trusts only a setting that makes money in both halves of
+the window. Mind what the history was recorded on: analytics rows written
+before a fix keep the old values (see the run log).
 
 ## Run log
 
@@ -195,3 +199,29 @@ fingerprint changes when the API does, so restart both together
 gone (see "What runs"): the bot now trades the tenor its pattern's edge was
 measured on. It last traded 2026-11-18. 7 of its 8 entries scored above the
 0.60 adaptive bar, so that bar is not what has kept it out.
+
+**2026-12-01: the premium stop is now the loss.** The first 3.5 sessions on
+the corrected inputs and index symbols (2026-11-25 to 2026-12-01): 40 trades,
+15 winners, -$13.4K. The premium stop closed 13 of them, all losers, for
+-$12.6K. On the 0DTE bots each was cut near -42%, a median 6-23 minutes in
+(by bot), so not the entry spread. Winners mostly left through the scale-out
+ladder (vanna's averaged +16%, charm's +44%). The average win ($373) was half
+the average loss ($760), which loses even at a 50% hit rate. Charm close
+magnet began trading the index symbols after the 2026-11-25 deploy, most
+likely because its charm inputs were fixed.
+
+Climax flow fade (16 trades, PF 0.28) has a second problem: its target is
+VWAP whenever VWAP sits on the profit side, however close. 8 of its 16 trades
+had VWAP within 0.2% at entry: seven returned -9% to +3% and one hit the 40%
+stop. The other 8 lost too (4 premium stops). `min_target_pct` (default 0, off) now
+lets it skip a fade with no room to the mean.
+
+Neither change goes live untested. The execution sweep's `debit_exits` grid
+replays a bot with its live settings, a 60% premium stop and none (a debit's
+loss is already capped at what it paid, and sizing assumes all of it), plus
+climax's room filter. Screen climax first: its inputs (flow, the GEX sign)
+were barely touched by the 2026-11-22 fixes, whereas vanna's and charm's
+history before 2026-11-25 carries the inverted dealer vanna and charm, so a
+replay of them tests exits on trades the live bots would not now take.
+Caveat: the harness trades 1 contract with the scale-out ladder off, so it
+compares exits on a plainer payoff than live.

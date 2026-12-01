@@ -20,12 +20,15 @@ Usage (same DB the backtest uses):
     python -m src.tools.tw_execution_sweep --bot put_wall_bouncer --interval-min 5
     python -m src.tools.tw_execution_sweep --bot long_gamma_iron_fly --days 90
     python -m src.tools.tw_execution_sweep --bot hedging_demand_close_momentum --days 90
+    python -m src.tools.tw_execution_sweep --grid debit_exits --bot climax_flow_fade --days 30
 
 The grid is chosen from the bot's class (``--grid`` overrides): the wall
 grid for the wall-reversion bots, the short-premium grid (gated default vs
 the tail-only / clock-only / negative-gamma twins, the band and uniform-gates
 arms, plus geometry) for any ``ShortPremiumBot``, and the gamma-sign x
-structure grid for the close momentum bot.
+structure grid for the close momentum bot. ``debit_exits`` varies only the
+exit of a directional debit bot (the forward-test fleet's premium stop).
+Several comma-separated bots share one replay.
 
 It runs two passes (train, test); at interval 5 that is ~2× a normal screen.
 Nothing here writes to any tw_* table.
@@ -34,6 +37,7 @@ Nothing here writes to any tw_* table.
 from __future__ import annotations
 
 import argparse
+import logging
 from datetime import datetime, timezone
 from typing import Any, Dict, List, Optional, Tuple
 
@@ -230,15 +234,42 @@ def close_momentum_grid() -> List[Tuple[str, Dict[str, Any]]]:
     return grid
 
 
+def debit_exits_grid(base: Optional[BotSpec] = None) -> List[Tuple[str, Dict[str, Any]]]:
+    """(label, param-overrides) exit variants for a directional debit bot.
+
+    The forward test's first week on the corrected analytics (2026-11-25 to
+    2026-12-01) lost $12.6K of its $13.4K to the premium stop: 13 of 40
+    trades, the 0DTE ones each cut near -42%, while the average win was half
+    the average loss. At a ~40% hit rate that payoff loses whatever the
+    signal. So the grid moves only the exit: the bot's live
+    settings, a 60% premium stop, and none (a debit's loss is already capped
+    at what it paid, and sizing assumes all of it). ClimaxFlowFade also gets
+    its optional minimum room to the mean (``min_target_pct``), alone and
+    with the wider stop.
+    """
+    grid: List[Tuple[str, Dict[str, Any]]] = [
+        ("live", {}),
+        ("stop60", {"max_premium_loss_pct": 0.60}),
+        ("no_premium_stop", {"max_premium_loss_pct": 0.0}),
+    ]
+    if base is not None and base.strategy_class == "ClimaxFlowFade":
+        grid.append(("room0.2", {"min_target_pct": 0.002}))
+        grid.append(("room0.2/stop60", {"min_target_pct": 0.002, "max_premium_loss_pct": 0.60}))
+    return grid
+
+
 GRIDS: Dict[str, Any] = {
     "wall": wall_execution_grid,
     "short_premium": short_premium_grid,
     "close_momentum": close_momentum_grid,
+    "debit_exits": debit_exits_grid,
 }
 
 
 def grid_for(base: BotSpec, name: str = "auto") -> List[Tuple[str, Dict[str, Any]]]:
     """Resolve the grid for ``base``: an explicit name, or by its bot class."""
+    if name == "debit_exits":
+        return debit_exits_grid(base)
     if name != "auto":
         return GRIDS[name]()
     from src.tradeworkz.bots.short_premium import ShortPremiumBot
@@ -252,11 +283,17 @@ def grid_for(base: BotSpec, name: str = "auto") -> List[Tuple[str, Dict[str, Any
     return wall_execution_grid()
 
 
-def build_specs(base: BotSpec, grid: List[Tuple[str, Dict[str, Any]]]) -> List[BotSpec]:
+def build_specs(
+    base: BotSpec, grid: List[Tuple[str, Dict[str, Any]]], *, label_prefix: bool = False
+) -> List[BotSpec]:
+    """One synthetic spec per grid config. ``label_prefix`` names the base bot
+    in each label, for a sweep over several bots at once."""
     specs: List[BotSpec] = []
     for i, (label, over) in enumerate(grid):
         params = dict(base.params or {})
         params.update(over)
+        if label_prefix:
+            label = f"{base.id}:{label}"
         specs.append(
             BotSpec(
                 id=f"{base.id}__cfg{i:02d}",
@@ -298,7 +335,12 @@ def _pf_str(pf: Optional[float]) -> str:
 
 def main(argv: Optional[List[str]] = None) -> int:
     ap = argparse.ArgumentParser(description=__doc__)
-    ap.add_argument("--bot", required=True, help="base bot id (e.g. call_wall_rejector)")
+    ap.add_argument(
+        "--bot",
+        required=True,
+        help="base bot id (e.g. call_wall_rejector), or several comma-separated: one replay "
+        "serves them all, since snapshots are shared",
+    )
     ap.add_argument("--days", type=int, default=45)
     ap.add_argument("--interval-min", type=int, default=5)
     ap.add_argument("--tolerance-min", type=int, default=10)
@@ -309,15 +351,21 @@ def main(argv: Optional[List[str]] = None) -> int:
         help="which execution grid to sweep (default: chosen from the bot's class)",
     )
     args = ap.parse_args(argv)
+    # Progress lines from the replay ("... 200/1638 steps"): a sweep can run
+    # an hour, so show it is moving. A no-op if logging is already set up.
+    logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
 
     catalog = known_specs()
-    base = catalog.get(args.bot)
-    if base is None:
-        print(f"unknown bot id: {args.bot}")
+    bot_ids = [b.strip() for b in args.bot.split(",") if b.strip()]
+    unknown = [b for b in bot_ids if b not in catalog]
+    if unknown or not bot_ids:
+        print(f"unknown bot id: {', '.join(unknown) or args.bot}")
         return 2
 
-    grid = grid_for(base, args.grid)
-    specs = build_specs(base, grid)
+    specs: List[BotSpec] = []
+    for bot_id in bot_ids:
+        base = catalog[bot_id]
+        specs += build_specs(base, grid_for(base, args.grid), label_prefix=len(bot_ids) > 1)
 
     from src.database import db_connection
 
@@ -353,18 +401,25 @@ def main(argv: Optional[List[str]] = None) -> int:
             and t["n_trades"] >= _MIN_HALF_TRADES
             and e["n_trades"] >= _MIN_HALF_TRADES
         )
-        rows.append((robust, pf if pf is not None else 1e9, spec.description, n, pf, exp, t, e))
+        base_id = spec.id.split("__cfg", 1)[0]
+        rows.append(
+            (robust, pf if pf is not None else 1e9, spec.description, n, pf, exp, t, e, base_id)
+        )
 
     rows.sort(key=lambda r: (r[0], r[1]), reverse=True)
+    # Several bots: keep each bot's configs together (the sort is stable, so
+    # robust-then-PF order holds within a bot).
+    rows.sort(key=lambda r: r[8])
+    width = max([28] + [len(r[2]) for r in rows])
     hdr = (
-        f"{'config':28s} {'nAll':>4} {'PFall':>6} {'expAll':>8} "
+        f"{'config':{width}s} {'nAll':>4} {'PFall':>6} {'expAll':>8} "
         f"{'nTr':>4} {'expTr':>8} {'nTe':>4} {'expTe':>8}  robust"
     )
     print(hdr)
     print("-" * len(hdr))
-    for robust, _key, label, n, pf, exp, t, e in rows:
+    for robust, _key, label, n, pf, exp, t, e, _base in rows:
         print(
-            f"{label:28s} {n:>4} {_pf_str(pf):>6} {exp:>8.2f} "
+            f"{label:{width}s} {n:>4} {_pf_str(pf):>6} {exp:>8.2f} "
             f"{t['n_trades']:>4} {t['expectancy']:>8.2f} "
             f"{e['n_trades']:>4} {e['expectancy']:>8.2f}  {'YES' if robust else ''}"
         )

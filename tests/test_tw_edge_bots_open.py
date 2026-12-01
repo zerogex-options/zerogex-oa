@@ -357,6 +357,21 @@ def test_climax_fade_shorts_a_bullish_burst():
     assert sig.target_price < 755.0  # target back toward the mean
 
 
+def test_climax_fade_skips_a_target_already_at_the_mean_only_when_asked():
+    """VWAP 0.05% under spot: the fade's target is reached at once, so the
+    trade can make less than it pays to enter. Off by default (today's
+    behavior); ``min_target_pct`` turns the skip on."""
+    snap = _climax_snap(vwap=754.62)  # 0.05% below 755.0, on the profit side
+    sig = _bot("climax_flow_fade").open_criteria(snap)
+    assert sig is not None and sig.target_price == 754.62
+    bot = _bot("climax_flow_fade")
+    bot.params = {**bot.params, "min_target_pct": 0.002}
+    assert bot.open_criteria(snap) is None
+    assert bot.miss_reasons.get("no_room_to_mean") == 1
+    # A mean 0.3% away is room enough.
+    assert bot.open_criteria(_climax_snap(vwap=752.74)) is not None
+
+
 def test_climax_fade_longs_a_bearish_burst():
     sig = _bot("climax_flow_fade").open_criteria(
         _climax_snap(

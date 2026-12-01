@@ -4632,6 +4632,11 @@ tradeworkz-backtest: ## Replay bots over history to screen for entry edge (args:
 	@echo "$(BLUE)=== TradeWorkz backtest (research screen: 1 contract, scaling OFF, ML neutral) ===$(NC)"
 	@$(VENV_PYTHON) -m src.tradeworkz.backtest $(ARGS)
 
+.PHONY: tradeworkz-sweep
+tradeworkz-sweep: ## Replay one or more bots across a grid of executions, scored on train/test halves (args: ARGS="--bot id1,id2 --grid debit_exits --days 30")
+	@echo "$(BLUE)=== TradeWorkz execution sweep (research: 1 contract, scaling OFF, ML neutral) ===$(NC)"
+	@$(VENV_PYTHON) -m src.tools.tw_execution_sweep $(ARGS)
+
 .PHONY: tradeworkz-forward-test
 tradeworkz-forward-test: ## Score the forward-test bots' live paper trades against the promotion bar, split by symbol / structure / tuning (args: ARGS="--since 2026-11-13 --bots id1,id2 --json")
 	@echo "$(BLUE)=== TradeWorkz forward tests (live paper trades, read-only) ===$(NC)"

@@ -155,6 +155,16 @@ class ClimaxFlowFade(BaseBot):
                 target = fixed_target
             stop = snap.spot * (1.0 - stop_pct)
 
+        # Room to the mean (optional, off by default). When VWAP is already
+        # within a few basis points, the fade's target is reached almost at
+        # once and the trade can only make less than it paid to enter: 8 of
+        # the forward test's first 16 post-2026-11-25 trades had VWAP within
+        # 0.2%: seven returned -9% to +3% and one hit the 40% stop. Screened
+        # through tw_execution_sweep's debit_exits grid before going live.
+        min_room = float(self.params.get("min_target_pct", 0.0))
+        if min_room > 0 and abs(target - snap.spot) < min_room * snap.spot:
+            return self._skip("no_room_to_mean")
+
         return TradeSignal(
             bot_id=self.spec.id,
             underlying=snap.underlying,
