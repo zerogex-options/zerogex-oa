@@ -363,12 +363,23 @@ def test_open_refuses_a_trade_the_chain_does_not_list(monkeypatch):
     assert not any(sql.startswith("INSERT INTO tw_positions") for sql, _p in conn._cur.calls)
 
 
-def test_backtest_tallies_a_refused_fit_as_an_entry_reject(monkeypatch):
-    from src.tradeworkz import backtest as bt
+def _stand_in_runner(bt):
+    """A harness runner whose bot's stubbed native signal is what gets fitted.
+
+    The forward-test re-expression is cleared (the live charm bot trades a
+    butterfly since 2026-12-02), so the stub's legs are the ones under test.
+    """
     from src.tradeworkz.registry import known_specs
 
-    spec = known_specs()["charm_close_magnet"]
-    runner = bt._BotRunner(spec, slippage_pct=0.0, tolerance_min=10)
+    runner = bt._BotRunner(known_specs()["charm_close_magnet"], slippage_pct=0.0, tolerance_min=10)
+    runner.bot.params = {k: v for k, v in runner.bot.params.items() if k != "structure_override"}
+    return runner
+
+
+def test_backtest_tallies_a_refused_fit_as_an_entry_reject(monkeypatch):
+    from src.tradeworkz import backtest as bt
+
+    runner = _stand_in_runner(bt)
     monkeypatch.setattr(
         runner.bot, "open_criteria", lambda snap: _signal([_leg("call", 140, TUE)], None)
     )
@@ -386,10 +397,8 @@ def test_backtest_tallies_a_refused_fit_as_an_entry_reject(monkeypatch):
 @pytest.mark.parametrize("u", ["SPY", "NVDA"])
 def test_backtest_prices_the_fitted_legs(monkeypatch, u):
     from src.tradeworkz import backtest as bt
-    from src.tradeworkz.registry import known_specs
 
-    spec = known_specs()["charm_close_magnet"]
-    runner = bt._BotRunner(spec, slippage_pct=0.0, tolerance_min=10)
+    runner = _stand_in_runner(bt)
     chain = NVDA if u == "NVDA" else SPY
     root = u
     monkeypatch.setattr(

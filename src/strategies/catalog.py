@@ -579,6 +579,17 @@ _FORCED_FLOW: Tuple[StrategyEntry, ...] = (
             "max_hold_minutes": 90,
             "dte_target": 0,
         },
+        bot_params={
+            # Forward test (2026-12-02): a butterfly with its body on the
+            # magnet, not a debit vertical toward it. The thesis is price
+            # settling at the magnet into the close, and a same-day vertical
+            # bought in the last two hours bleeds whether or not that happens:
+            # 7 of its trades from 2026-11-25 to 2026-12-02 hit the 40% premium
+            # stop, 6 of them with spot within 0.07% of entry, and none moved
+            # more than 0.22% its way before the time stop. A butterfly gains
+            # as the close nears with spot at the body.
+            "structure_override": "butterfly",
+        },
         research=(
             ResearchRun(
                 ran_on=date(2026, 8, 15),
@@ -925,6 +936,15 @@ _ORDER_FLOW: Tuple[StrategyEntry, ...] = (
             "stop_pct": 0.004,
             "max_hold_minutes": 45,
             "dte_target": 0,
+        },
+        bot_params={
+            # Forward test (2026-12-02): skip a fade whose target sits within
+            # 0.2% of spot. VWAP is its target whenever VWAP is on the profit
+            # side, however close; 8 of its 16 trades from 2026-11-25 to
+            # 2026-12-01 had VWAP within 0.2%, and seven of those returned -9%
+            # to +3% (the eighth hit the 40% stop). The 30-day replay agrees
+            # on too few trades to count (it dropped 3 that lost together).
+            "min_target_pct": 0.002,
         },
         research=(
             ResearchRun(

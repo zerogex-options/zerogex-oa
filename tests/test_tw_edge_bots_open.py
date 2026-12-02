@@ -85,6 +85,18 @@ def test_charm_close_magnet_fires_toward_pin_when_flow_agrees():
     assert sig.target_price == 757.0  # the pin
 
 
+def test_charm_close_magnet_trades_a_butterfly_on_its_magnet():
+    """Forward test (2026-12-02): the live bot re-expresses its signal as a
+    butterfly with the body on the magnet. A same-day vertical bought in the
+    last two hours bled on time decay whether or not price reached the pin."""
+    sig = _bot("charm_close_magnet").evaluate_open(_charm_snap())
+    assert sig is not None
+    assert sig.strategy_type == "LONG_CALL_BUTTERFLY"
+    legs = sorted((float(leg.strike), leg.side) for leg in sig.legs)
+    assert legs == [(755.0, "long"), (757.0, "short"), (757.0, "short"), (759.0, "long")]
+    assert sig.target_price == 757.0  # the exits still key off the magnet
+
+
 def test_charm_close_magnet_abstains_when_flow_opposes_pin():
     """The whole edge: if forced charm flow does NOT point at the pin, stand
     down — this is the setup the retired EodPinDrifter lost money on."""
@@ -357,19 +369,20 @@ def test_climax_fade_shorts_a_bullish_burst():
     assert sig.target_price < 755.0  # target back toward the mean
 
 
-def test_climax_fade_skips_a_target_already_at_the_mean_only_when_asked():
+def test_climax_fade_skips_a_target_already_at_the_mean():
     """VWAP 0.05% under spot: the fade's target is reached at once, so the
-    trade can make less than it pays to enter. Off by default (today's
-    behavior); ``min_target_pct`` turns the skip on."""
+    trade can make less than it pays to enter. The live bot skips it
+    (``min_target_pct`` 0.2%, since 2026-12-02); 0 restores the old behavior."""
     snap = _climax_snap(vwap=754.62)  # 0.05% below 755.0, on the profit side
-    sig = _bot("climax_flow_fade").open_criteria(snap)
-    assert sig is not None and sig.target_price == 754.62
     bot = _bot("climax_flow_fade")
-    bot.params = {**bot.params, "min_target_pct": 0.002}
+    assert bot.params["min_target_pct"] == 0.002
     assert bot.open_criteria(snap) is None
     assert bot.miss_reasons.get("no_room_to_mean") == 1
     # A mean 0.3% away is room enough.
     assert bot.open_criteria(_climax_snap(vwap=752.74)) is not None
+    bot.params = {**bot.params, "min_target_pct": 0.0}
+    sig = bot.open_criteria(snap)
+    assert sig is not None and sig.target_price == 754.62
 
 
 def test_climax_fade_longs_a_bearish_burst():

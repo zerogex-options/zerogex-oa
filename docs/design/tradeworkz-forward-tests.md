@@ -225,3 +225,21 @@ history before 2026-11-25 carries the inverted dealer vanna and charm, so a
 replay of them tests exits on trades the live bots would not now take.
 Caveat: the harness trades 1 contract with the scale-out ladder off, so it
 compares exits on a plainer payoff than live.
+
+**2026-12-02: the stop is not the problem; charm moves to a butterfly.** The
+30-day climax replay found only 9 trades (1 in its first half): it checks
+every 5 minutes and climax's flow bursts are shorter, so it cannot judge
+this bot. The live trades answered instead. Of the 19 the premium stop closed
+from 2026-11-25 to 2026-12-02, price later reached the bot's target before its
+price stop once (a climax trade), went on to hit the bot's own price stop 6
+times, and ended within 0.3% of entry at the time stop the other 12, where
+decay would have taken the spread anyway. The stop fired a median 0.13%
+against the trade, short of the price stops (0.3-0.4%); 6 of charm's 7 fired
+with spot within 0.07% of entry, on time decay alone. A looser stop would not
+help: the entries show no follow-through at these holds.
+
+Changes: charm close magnet trades a butterfly with its body on the magnet
+(`structure_override: butterfly`), which gains if price settles there into the
+close, where its vertical bled either way. Climax flow fade skips a fade with
+less than 0.2% to its target (`min_target_pct`). Both start new tunings.
+Vanna and the rest are unchanged.

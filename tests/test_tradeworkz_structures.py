@@ -317,6 +317,9 @@ def test_the_harness_refuses_an_uncapped_structure(monkeypatch):
     from src.tradeworkz.registry import known_specs
 
     runner = bt._BotRunner(known_specs()["charm_close_magnet"], slippage_pct=0.0, tolerance_min=10)
+    # The naked signal itself is under test, not a re-expression of it (the
+    # live charm bot trades a butterfly, which would cap the risk).
+    runner.bot.params = {k: v for k, v in runner.bot.params.items() if k != "structure_override"}
     naked = _directional()
     naked.legs = [_leg("put", "short", 180)]
     monkeypatch.setattr(runner.bot, "open_criteria", lambda snap: naked)
