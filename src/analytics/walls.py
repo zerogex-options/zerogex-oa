@@ -707,6 +707,19 @@ def compute_gamma_flip_from_strikes(
         narrower than the two strikes bracketing it: a strike ladder is far
         coarser than the canonical price grid, and a fixed 1% window can
         otherwise contain no strike at all.
+      * **Local gamma** — the strikes bracketing the crossing (and one more
+        on each side) carry real gamma: at least
+        ``GAMMA_PROFILE_STRUCTURAL_MIN_FRAC`` of the book's largest single
+        strike.  A genuine crossing is the curve being PUSHED through zero by
+        the gamma at those strikes; a noise crossing sits where the per-strike
+        gamma has decayed to ~1e-9 of the peak or less.  The structural gate
+        alone cannot tell them apart when the noise band's top edge sits
+        within one window of the put mass, because the window then borrows
+        the adjacent dive's magnitude: SPX 0DTE, 2026-12-03, where the flip
+        jumped ~290 points to the tail edge once the book turned net short
+        and then climbed with it as out-of-the-money gamma decayed.  SPY's
+        tail sat ~4% from spot, out of the window's reach, which is why the
+        structural gate held there.
       * **Actionable distance** — within
         ``GAMMA_PROFILE_MAX_FLIP_DISTANCE_PCT`` of ``spot_price``.
 
@@ -746,12 +759,15 @@ def compute_gamma_flip_from_strikes(
         # cumulative curve can cross zero.
         return None
 
-    # Build the ascending cumulative curve [(strike, running_net_gamma), …].
+    # Build the ascending cumulative curve [(strike, running_net_gamma), …],
+    # keeping each strike's own net gamma (the curve's step) alongside it.
     cumulative = 0.0
     curve: List[Tuple[float, float]] = []
+    steps: List[float] = []
     for strike in sorted(agg.keys()):
         cumulative += agg[strike]
         curve.append((strike, cumulative))
+        steps.append(abs(agg[strike]))
 
     # ── Gate inputs ────────────────────────────────────────────────────────
     lo_strike, hi_strike = curve[0][0], curve[-1][0]
@@ -771,15 +787,24 @@ def compute_gamma_flip_from_strikes(
     if reference <= 0.0:
         reference = max(abs_curve)
     floor_abs = GAMMA_PROFILE_STRUCTURAL_MIN_FRAC * reference
+    # Local-gamma floor: a fraction of the book's largest single strike.  The
+    # peak, not a percentile: on a wide chain most strikes are tail, so a
+    # percentile of the steps would itself be noise.
+    local_floor = GAMMA_PROFILE_STRUCTURAL_MIN_FRAC * max(steps)
 
     best_flip: Optional[float] = None
     best_dist = float("inf")
 
-    def _consider(candidate: float, bracket_gap: float) -> None:
+    def _consider(candidate: float, bracket_gap: float, lo_idx: int, hi_idx: int) -> None:
         nonlocal best_flip, best_dist
         if candidate < interior_lo or candidate > interior_hi:
             return
         if abs(candidate - spot_price) / spot_price > GAMMA_PROFILE_MAX_FLIP_DISTANCE_PCT:
+            return
+        # Local gamma: the strikes from lo_idx to hi_idx bracket the crossing,
+        # widened by one strike on each side.
+        local = max(steps[max(0, lo_idx - 1) : min(len(steps), hi_idx + 2)])
+        if local < local_floor:
             return
         half = max(GAMMA_PROFILE_STRUCTURAL_WINDOW_PCT * candidate, bracket_gap)
         window_peak = 0.0
@@ -803,12 +828,13 @@ def compute_gamma_flip_from_strikes(
         s1, c1 = curve[i]
         s2, c2 = curve[i + 1]
         if c1 == 0.0:
-            _consider(s1, s2 - s1)
+            _consider(s1, s2 - s1, i, i)
         elif c1 * c2 < 0.0:
-            _consider(s1 + (s2 - s1) * (-c1) / (c2 - c1), s2 - s1)
+            _consider(s1 + (s2 - s1) * (-c1) / (c2 - c1), s2 - s1, i, i + 1)
     last_s, last_c = curve[-1]
     if last_c == 0.0:
-        _consider(last_s, last_s - curve[-2][0])
+        last = len(curve) - 1
+        _consider(last_s, last_s - curve[-2][0], last, last)
 
     return best_flip
 

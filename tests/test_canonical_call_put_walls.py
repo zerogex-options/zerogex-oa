@@ -386,6 +386,8 @@ import math  # noqa: E402
 
 from src.config import (  # noqa: E402
     GAMMA_PROFILE_MAX_FLIP_DISTANCE_PCT,
+    GAMMA_PROFILE_STRUCTURAL_MIN_FRAC,
+    GAMMA_PROFILE_STRUCTURAL_WINDOW_PCT,
 )
 
 
@@ -397,6 +399,9 @@ def _tail_noise_book(
     call_peak: float = 26000.0,
     lo: float = 600.0,
     hi: float = 900.0,
+    step: float = 1.0,
+    width: float = 7.0,
+    hours_left: float = 2.0,
 ) -> list:
     """A 0DTE-shaped book: real gamma in a tight band around spot, and a long
     deep-OTM tail whose γ × OI underflows towards zero.
@@ -412,7 +417,7 @@ def _tail_noise_book(
     where only the structural gate can reject it.  That is the case this
     fixture has to reproduce.
     """
-    ttm = 2.0 / (24 * 365)  # ~2h to expiry, the 2:45 PM bucket
+    ttm = hours_left / (24 * 365)  # default ~2h to expiry, the 2:45 PM bucket
 
     def gamma(strike: float) -> float:
         # Wing IV rises steeply, so tail gamma decays smoothly towards zero
@@ -422,7 +427,7 @@ def _tail_noise_book(
         return math.exp(-0.5 * d1 * d1) / math.sqrt(2 * math.pi) / (spot * iv * math.sqrt(ttm))
 
     def bell(strike: float, centre: float, peak: float) -> float:
-        return peak * math.exp(-((strike - centre) ** 2) / (2 * 7.0 ** 2))
+        return peak * math.exp(-((strike - centre) ** 2) / (2 * width**2))
 
     def floors(strike: float) -> tuple:
         n = int(strike)
@@ -445,7 +450,7 @@ def _tail_noise_book(
                 g * (bell(strike, put_centre, put_peak) + put_floor),
             )
         )
-        strike += 1.0
+        strike += step
     return rows
 
 
@@ -531,3 +536,85 @@ def test_flip_gates_survive_a_much_wider_chain():
         lo=400.0, hi=1100.0,
     )
     assert compute_gamma_flip_from_strikes(genuine_wide, spot_price=753.87) is not None
+
+
+# ---------------------------------------------------------------------------
+# SPX 0DTE, 2026-12-03: the structural gate's window borrowed the put dive.
+#
+# On SPY the tail's crossings sat ~4% below spot, out of reach of the ±1%
+# structural window, so that gate rejected them.  On SPX in the last hour the
+# put mass sat within 1% of the tail's top edge: the window around a noise
+# crossing reached the dive, borrowed its magnitude and passed.  The heatmap's
+# 0DTE flip jumped ~290 points to the tail edge when the book turned net
+# short, then climbed with it as out-of-the-money gamma decayed.  The
+# local-gamma gate rejects it: the strikes bracketing that crossing carry
+# ~1e-9 of the book's largest strike.
+# ---------------------------------------------------------------------------
+
+_SPX_SPOT = 7405.0
+
+
+def _spx_book(hours_left: float, call_centre: float) -> list:
+    return _tail_noise_book(
+        spot=_SPX_SPOT,
+        put_centre=7365.0,
+        call_centre=call_centre,
+        lo=5800.0,
+        hi=8800.0,
+        step=5.0,
+        hours_left=hours_left,
+    )
+
+
+def _ungated_crossings(rows: list) -> list:
+    agg: dict = {}
+    for row in rows:
+        agg[row["strike"]] = agg.get(row["strike"], 0.0) + row["call_gamma"] - row["put_gamma"]
+    running = 0.0
+    curve = []
+    for strike in sorted(agg):
+        running += agg[strike]
+        curve.append((strike, running))
+    out = []
+    for i in range(len(curve) - 1):
+        (s1, c1), (s2, c2) = curve[i], curve[i + 1]
+        if c1 == 0.0:
+            out.append(s1)
+        elif c1 * c2 < 0.0:
+            out.append(s1 + (s2 - s1) * (-c1) / (c2 - c1))
+    return out, agg, curve
+
+
+def test_flip_rejects_spx_tail_edge_that_the_structural_window_reaches():
+    """The reported regression: the last hour of a net-short SPX 0DTE book
+    must resolve to NULL, not to the top edge of its tail."""
+    rows = _spx_book(hours_left=1.0, call_centre=7450.0)
+    total = sum(r["call_gamma"] - r["put_gamma"] for r in rows)
+    assert total < 0, "fixture must be net short for this to be the stranded case"
+
+    crossings, agg, curve = _ungated_crossings(rows)
+    nearest = min(crossings, key=lambda c: abs(c - _SPX_SPOT))
+    # The case the structural gate alone let through: the crossing itself is
+    # noise, but its ±window reaches the put dive.
+    peak_step = max(abs(v) for v in agg.values())
+    local = max(abs(v) for k, v in agg.items() if abs(k - nearest) <= 5.0)
+    assert local < 1e-6 * peak_step, "the crossing must sit in the noise tail"
+    reference = sorted(abs(c) for _, c in curve)[int(0.9 * (len(curve) - 1))]
+    half = max(GAMMA_PROFILE_STRUCTURAL_WINDOW_PCT * nearest, 5.0)
+    window_peak = max(abs(c) for k, c in curve if abs(k - nearest) <= half)
+    assert (
+        window_peak >= GAMMA_PROFILE_STRUCTURAL_MIN_FRAC * reference
+    ), "fixture must reproduce the window borrowing the dive"
+
+    assert compute_gamma_flip_from_strikes(rows, spot_price=_SPX_SPOT) is None
+
+
+def test_flip_keeps_the_genuine_spx_crossing_before_the_book_turns_short():
+    """Earlier in the afternoon the same book is net long and its flip is a
+    real crossing above spot: the local-gamma gate must leave it alone."""
+    rows = _spx_book(hours_left=2.0, call_centre=7440.0)
+    assert sum(r["call_gamma"] - r["put_gamma"] for r in rows) > 0
+
+    flip = compute_gamma_flip_from_strikes(rows, spot_price=_SPX_SPOT)
+    assert flip is not None
+    assert 7420.0 <= flip <= 7460.0, f"flip {flip} should sit in the call mass above spot"
