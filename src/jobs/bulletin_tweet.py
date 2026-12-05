@@ -360,7 +360,7 @@ class SymbolBulletin:
     session_high: float | None = None
     session_low: float | None = None
     momentum_label: str | None = None
-    regime: str | None = None  # "negative" / "positive" / "neutral"
+    regime: str | None = None  # "negative" / "positive" / "neutral" / "unresolved"
     # Charm-into-Close headline (Phase 4): dollars of stock dealers must trade by
     # the 4pm bell from time decay ALONE if spot holds. Positive = forced buying.
     charm_close_flow: float | None = None
@@ -1119,13 +1119,23 @@ def _text_problems(
     return problems
 
 
+# The regimes that say which way dealers lean.  With no gamma flip near spot
+# the card still shows one of these, read off the sign of net GEX at spot.
+_SIGNED_REGIMES = ("positive", "negative")
+
+
 def _data_problems(
     featured: SymbolBulletin | None,
     card: "CardRender | None",
     news_problem: str | None,
     image_required: bool = True,
 ) -> list[str]:
-    """What's missing from the inputs.  The writer can't fix these."""
+    """What's missing from the inputs.  The writer can't fix these.
+
+    A missing gamma flip holds the post only when the regime is unresolved
+    too.  When no flip sits near spot, the card reads the regime off the sign
+    of net GEX at spot, and the post goes out without a flip in its key levels
+    list; the prose says there's no flip nearby and which way dealers lean."""
     if featured is None:
         return ["No symbol had any data to post about."]
     problems: list[str] = []
@@ -1135,11 +1145,19 @@ def _data_problems(
         elif card.error:
             problems.append(card.error)
     for key, label in KEY_LEVELS:
-        if getattr(featured, key) is None:
-            problems.append(
-                f"The live bulletin shows no {label} for {featured.symbol}, "
-                "so the key levels would be incomplete."
-            )
+        if getattr(featured, key) is not None:
+            continue
+        if key == "gamma_flip":
+            if featured.regime not in _SIGNED_REGIMES:
+                problems.append(
+                    f"The live bulletin shows no gamma flip for {featured.symbol} and its "
+                    "regime is unresolved, so the post would have no dealer-gamma read."
+                )
+            continue
+        problems.append(
+            f"The live bulletin shows no {label} for {featured.symbol}, "
+            "so the key levels would be incomplete."
+        )
     if featured.spot is None:
         problems.append(f"There's no {featured.symbol} price to write from.")
     if news_problem:

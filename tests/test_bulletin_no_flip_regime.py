@@ -1,18 +1,20 @@
-"""The X-post writer and fact-check when no gamma flip sits near spot.
+"""The X post on a day when no gamma flip sits near spot.
 
 On 2026-11-25 NDX was down 3.52% with net GEX at spot of -$1.03B and no flip.
 The Live Bulletin card now reads the regime off the sign of net GEX at spot in
 that case and sends "negative" (or "positive") with a null flip, instead of
-"unresolved".  The writer and the fact-check used to be told that the regime
-is only ever spot against the flip.  These checks pin the definition that
-covers a missing flip, and that the card's regime, flip and net GEX reach both
-models together, so the definition always has the fields it names.
+"unresolved".  These checks pin the writer's and the fact-check's definition
+of a regime with no flip, that the card's regime, flip and net GEX reach both
+models together, and that such a day posts: a missing flip holds the post only
+when the regime is unresolved too.
 """
 
 from __future__ import annotations
 
 import json
 from datetime import date
+
+import pytest
 
 from tests.test_bulletin_review_gate import _claude
 
@@ -61,8 +63,10 @@ def test_the_writer_is_told_what_a_regime_without_a_flip_means():
         "sign of net_gex, which is dealer gamma at spot" in prompt
     )
     assert '"unresolved" means the image had neither a flip nor net_gex' in prompt
-    # How to write it: name the side dealers are on, never a flip that isn't there.
-    assert "don't say price is above or below the gamma flip: there isn't one near it" in prompt
+    # How to write it: say there's no flip nearby, which explains the levels
+    # list, and never put price against a flip that isn't there.
+    assert "the key levels list has no flip in it, so say there's no flip nearby" in prompt
+    assert "Don't say price is above or below the gamma flip." in prompt
     assert '"regime" is "unresolved", don\'t call the regime either way' in prompt
     # Every field the definition names is in what the writer is handed.
     levels = _ndx_input().to_prompt_dict()
@@ -81,6 +85,10 @@ def test_the_fact_check_judges_a_regime_without_a_flip_by_net_gex():
     # A Morning Read can still name the 0DTE flip: it's its own level.
     assert 'a 0DTE flip from "zero_dte" is a separate level' in rule
     assert 'With "unresolved", no regime claim is supported' in rule
+    # The card has no flip to draw that day.  That isn't a broken image, which
+    # would hold the post.
+    assert "When gamma_flip is null, the card draws no flip" in prompt
+    assert "that's expected too, not a missing level" in prompt
 
 
 def test_a_draft_that_names_no_flip_needs_no_correction(monkeypatch):
@@ -181,3 +189,115 @@ def test_the_fact_check_sees_the_same_regime_flip_and_net_gex(monkeypatch):
     levels = seen["payload"]["levels"]
     assert (levels["gamma_flip"], levels["regime"]) == (None, "negative")
     assert levels["net_gex"] < 0
+
+
+# ---------------------------------------------------------------------------
+# Posting on a no-flip day
+# ---------------------------------------------------------------------------
+
+
+def _no_flip_featured(**card_overrides):
+    from src.jobs import bulletin_tweet as bt
+
+    b = bt.SymbolBulletin(symbol="NDX", prior_close=21507.0)
+    bt._apply_card_levels(b, {**NDX_CARD, **card_overrides})
+    return b
+
+
+def test_a_signed_regime_with_no_flip_is_not_held_for_the_flip():
+    from src.jobs import bulletin_tweet as bt
+
+    card = bt.CardRender(levels=NDX_CARD)
+    assert bt._data_problems(_no_flip_featured(), card, None) == []
+    positive = _no_flip_featured(net_gex=1.32e9, regime="positive")
+    assert bt._data_problems(positive, card, None) == []
+
+
+def test_with_the_regime_unresolved_too_the_post_is_still_held():
+    from src.jobs import bulletin_tweet as bt
+
+    held = [
+        "The live bulletin shows no gamma flip for NDX and its regime is unresolved, "
+        "so the post would have no dealer-gamma read."
+    ]
+    b = _no_flip_featured(net_gex=None, regime="unresolved")
+    assert bt._data_problems(b, bt.CardRender(levels=NDX_CARD), None) == held
+    # The admin page's Regenerate reads the database, not the card.  With no
+    # flip and no net GEX at spot there, the regime comes back None.
+    b.regime = None
+    assert bt._data_problems(b, None, None, image_required=False) == held
+
+
+def test_a_missing_wall_still_holds_a_no_flip_post():
+    from src.jobs import bulletin_tweet as bt
+
+    b = _no_flip_featured(put_wall=None)
+    assert bt._data_problems(b, bt.CardRender(levels=NDX_CARD), None) == [
+        "The live bulletin shows no put wall for NDX, so the key levels would be incomplete."
+    ]
+
+
+def _render_card(monkeypatch, mod, **overrides):
+    """The card screenshot, drawing the given levels."""
+    from tests.test_bulletin_tweet_job import _card_levels, _png_bytes
+
+    def _fake_card(symbol, mode, site_url, out_path, **kwargs):
+        out_path.parent.mkdir(parents=True, exist_ok=True)
+        out_path.write_bytes(_png_bytes())
+        return mod.CardRender(png_path=out_path, levels=_card_levels(symbol, **overrides))
+
+    monkeypatch.setattr(mod, "render_bulletin_card", _fake_card)
+
+
+async def _fire(mod, tmp_path):
+    args = mod._parse_args(
+        [
+            "--mode",
+            "close",
+            "--date",
+            "2026-07-06",  # Monday
+            "--artifact-dir",
+            str(tmp_path),
+            "--allow-non-trading-day",
+        ]
+    )
+    rc = await mod._run(args)
+    day_dir = tmp_path / "close" / "2026-07-06"
+    return rc, json.loads((day_dir / "manifest.json").read_text()), day_dir
+
+
+@pytest.mark.asyncio
+async def test_a_no_flip_day_goes_out_without_a_flip_line(tmp_path, monkeypatch):
+    from tests.test_bulletin_tweet_job import _passing_run, _reload_module
+
+    mod = _reload_module()
+    stubs = _passing_run(monkeypatch, mod)
+    _render_card(monkeypatch, mod, gamma_flip=None, net_gex=-1.25e9, regime="negative")
+    rc, manifest, day_dir = await _fire(mod, tmp_path)
+    assert rc == 0
+    assert manifest["state"] == "dry_run"
+    assert manifest["problems"] == []
+    lines = (day_dir / "tweet_text.md").read_text().splitlines()
+    assert "• 740 put wall" in lines and "• 745 call wall" in lines
+    assert not [line for line in lines if line.endswith("gamma flip")]
+    # The writer and the fact-check both saw the regime with the flip missing.
+    (present,) = [s for s in stubs["writer"][0]["present"] if s.symbol == "SPY"]
+    assert (present.gamma_flip, present.regime) == (None, "negative")
+    assert stubs["review"][0]["symbol"].regime == "negative"
+
+
+@pytest.mark.asyncio
+async def test_a_no_flip_day_with_an_unresolved_regime_is_held(tmp_path, monkeypatch):
+    from tests.test_bulletin_tweet_job import _passing_run, _reload_module
+
+    mod = _reload_module()
+    _passing_run(monkeypatch, mod)
+    _render_card(monkeypatch, mod, gamma_flip=None, net_gex=None, regime="unresolved")
+    rc, manifest, _ = await _fire(mod, tmp_path)
+    assert rc == 1
+    assert manifest["state"] == "blocked"
+    unresolved = (
+        "The live bulletin shows no gamma flip for SPY and its regime is unresolved, "
+        "so the post would have no dealer-gamma read."
+    )
+    assert manifest["problems"] == [unresolved]

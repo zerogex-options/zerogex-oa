@@ -122,9 +122,10 @@ WHAT TO WRITE
   two levels that matter, not all of them.  Explain the regime in plain
   words: above the gamma flip dealers are long gamma and their hedging tends
   to damp moves; below it they are short gamma and their hedging tends to add
-  to them.  When gamma_flip is null, say which way dealers lean from
-  "regime" (long gamma for "positive", short for "negative"), and don't say
-  price is above or below the gamma flip: there isn't one near it.  When
+  to them.  When gamma_flip is null, no flip sits near price and the key
+  levels list has no flip in it, so say there's no flip nearby and which
+  way dealers lean from "regime" (long gamma for "positive", short for
+  "negative").  Don't say price is above or below the gamma flip.  When
   "regime" is "unresolved", don't call the regime either way.
 * "bottom_line": one to three sentences with the takeaway.  An opinion is
   fine; a trade call is not.  Don't start it with "Bottom line", that label
@@ -1158,10 +1159,12 @@ Bulletin card for the featured symbol.  Flag a blank, cut-off or error page,
 a card for a different symbol, or a card whose main levels show a dash
 instead of a number.  The exact numbers were read from the page itself and
 are in "levels", so don't re-read small digits from the picture.  The
-Morning Read's 0DTE-only levels are not on the image; that's expected.  The
-change shown next to the card's price is measured from the card's own
-reference close, which after the 4:00 PM bell is today's close; judge the
-day's move by change_vs_prior_close_pct only.
+Morning Read's 0DTE-only levels are not on the image; that's expected.  When
+gamma_flip is null, the card draws no flip and its regime label says no flip
+sits near spot; that's expected too, not a missing level.  The change shown
+next to the card's price is measured from the card's own reference close,
+which after the 4:00 PM bell is today's close; judge the day's move by
+change_vs_prior_close_pct only.
 
 Each problem is one short sentence that quotes the words at fault and says
 what is wrong.  Empty lists mean the post can go out.

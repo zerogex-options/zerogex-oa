@@ -114,7 +114,9 @@ def test_data_problems_name_every_missing_piece():
     problems = bt._data_problems(_featured(bt, gamma_flip=None), card, "No CNBC headlines.")
     assert problems == [
         "The live bulletin screenshot failed: Chromium couldn't start.",
-        "The live bulletin shows no gamma flip for SPY, so the key levels would be incomplete.",
+        # No flip and no regime to post instead (see test_bulletin_no_flip_regime).
+        "The live bulletin shows no gamma flip for SPY and its regime is unresolved, "
+        "so the post would have no dealer-gamma read.",
         "No CNBC headlines.",
     ]
     assert bt._data_problems(None, None, None) == ["No symbol had any data to post about."]
