@@ -49,7 +49,7 @@ from src.symbols import (
     resolve_monthly_underlying,
     symbols_table_asset_type,
 )
-from src.market_calendar import cash_index_bar_in_session
+from src.market_calendar import cash_index_bar_in_session, is_underlying_active_session
 from src.tools.cash_index_open_repair import repair_one_session_open
 from src.config import (
     configured_provider_name,
@@ -651,6 +651,10 @@ class IngestionEngine:
         # (see _repair_session_open_if_needed). None until the first post-open
         # bar of a session is written; reset implicitly by the date comparison.
         self._session_open_repaired: Optional[_date] = None
+        # Cash-session date (cash_session_date: one per night, 20:00 to the
+        # next 09:30 ET) whose dropped overnight stock/ETF print has already
+        # been logged (see _note_overnight_print_dropped).
+        self._overnight_drop_logged_for: Optional[_date] = None
         self._option_bucket_last_write: Dict[tuple[str, datetime], float] = {}
 
         # Active StreamManager during run_streaming(). Held so _signal_handler
@@ -779,6 +783,28 @@ class IngestionEngine:
         with self._underlying_store_lock:
             self._store_underlying(data)
 
+    def _note_overnight_print_dropped(self, bucket: datetime, close: Any) -> None:
+        """Log, once a night, that a stock/ETF print outside 04:00-20:00 ET was dropped.
+
+        Once rather than once a poll: a vendor serving the overnight session
+        answers with it on every poll, a second apart. The line is how an
+        operator learns that the feed has started carrying 23/5 prints, which
+        is where a decision to show overnight prices would start.
+        """
+        night = cash_session_date(bucket)
+        if getattr(self, "_overnight_drop_logged_for", None) == night:
+            return
+        self._overnight_drop_logged_for = night
+        stamp = bucket if bucket.tzinfo is not None else pytz.UTC.localize(bucket)
+        logger.info(
+            "%s: not storing the %s ET print (close %s): stocks and ETFs are kept "
+            "to 04:00-20:00 ET, so overnight 23/5 prints are dropped. Logged once "
+            "a night.",
+            self.db_symbol,
+            stamp.astimezone(ET).strftime("%Y-%m-%d %H:%M"),
+            close,
+        )
+
     def _store_underlying(self, data: Dict[str, Any]):
         """Store latest 1-minute underlying bar snapshot with upsert semantics."""
         # The stream delivers the current 1-minute bar continuously.
@@ -803,6 +829,23 @@ class IngestionEngine:
         # beyond that, and storing such a bar would also publish it to the
         # WebSocket and refresh the price the Greeks gate trusts. Drop it.
         if is_cash_index(self.db_symbol) and not cash_index_bar_in_session(bucket):
+            return
+
+        # A stock or ETF stores bars for 04:00-20:00 ET on a trading day, the
+        # window every reader of underlying_quotes was written for. From
+        # 2026-12-06 US equities also trade overnight (21:00-04:00 ET, "23/5")
+        # and a vendor may start serving those prints. Stored, they would go
+        # out as live ticks and onto the charts under a "Closed" session label,
+        # and keep the price the Greeks gate trusts moving all night, while
+        # the option poller rewrites every contract's closing quote on each
+        # poll. The rest of the pipeline assumes no stock bars between 20:00
+        # and 04:00 and one session per ET day, while an overnight trade after
+        # 21:00 carries the next day's trade date. Overnight prices are a
+        # feature to build on purpose, not a side effect of a vendor change.
+        if not is_cash_index(self.db_symbol) and not is_underlying_active_session(
+            bucket, symbol=self.db_symbol
+        ):
+            self._note_overnight_print_dropped(bucket, data.get("close"))
             return
 
         payload = {

@@ -10,8 +10,12 @@ Two things ThetaData does that TradeStation did not, both seen in production on
   close. The provider now drops a print more than a few minutes old.
 * After the close it keeps printing: SPX to 16:04, NDX to 17:15. TradeStation
   stored SPX through 16:01 and NDX through 16:00. ``_store_underlying`` keeps
-  the session plus five closing minutes for every cash index, and leaves ETFs
-  alone.
+  the session plus five closing minutes for every cash index.
+
+Stocks and ETFs keep their own window, 04:00-20:00 ET on a trading day. US
+equities trade overnight from 2026-12-06 (21:00-04:00 ET, "23/5"); if the feed
+starts serving those prints, ``_store_underlying`` drops them rather than let
+them reach the charts, the live ticks and the Greeks gate.
 """
 
 from __future__ import annotations
@@ -21,6 +25,7 @@ from datetime import date, datetime, timedelta, timezone
 import pytest
 import pytz
 
+import src.ingestion.main_engine as main_engine
 import src.market_calendar as mc
 from src.ingestion.main_engine import IngestionEngine
 from src.ingestion.providers.thetadata import ThetaDataProvider
@@ -150,11 +155,102 @@ def test_session_and_closing_minute_bars_are_stored(monkeypatch, symbol, polled_
     assert e.latest_underlying_price == 6650.0
 
 
-def test_etf_is_not_gated(monkeypatch):
+def test_etf_after_hours_bar_is_stored(monkeypatch):
     # SPY trades extended hours; its after-hours bars are real.
     e, written = _engine(monkeypatch, "SPY")
     e._store_underlying(_poll(_et(2026, 10, 19, 18, 30, 0), close=665.0))
     assert len(written) == 1
+
+
+# ---------------------------------------------------------------------------
+# Stocks and ETFs: 04:00-20:00 ET, no overnight (23/5) prints
+# ---------------------------------------------------------------------------
+
+# 2026-12-06 is the Sunday the overnight session opens (21:00 ET); 2026-12-07
+# is a Monday, 2026-12-08 a Tuesday. EST, so ET is UTC-5.
+
+
+@pytest.mark.parametrize("symbol", ["SPY", "QQQ", "NVDA", "MSFT"])
+@pytest.mark.parametrize(
+    "polled_at",
+    [
+        _et(2026, 12, 6, 21, 0, 30),  # the first overnight minute, a Sunday
+        _et(2026, 12, 7, 0, 0, 30),  # when the engines wake on Monday
+        _et(2026, 12, 7, 3, 59, 30),  # the last overnight minute
+        _et(2026, 12, 7, 20, 1, 30),  # the 20:00-21:00 pause
+        _et(2026, 12, 7, 21, 0, 30),  # the overnight session reopens
+        _et(2026, 12, 8, 2, 0, 0),
+    ],
+)
+def test_overnight_print_is_not_stored(monkeypatch, symbol, polled_at):
+    e, written = _engine(monkeypatch, symbol)
+    e._store_underlying(_poll(polled_at, close=665.0))
+    assert written == []
+    # Nor does it refresh the price the Greeks freshness gate trusts.
+    assert e.latest_underlying_price is None
+    assert e.latest_underlying_timestamp is None
+
+
+@pytest.mark.parametrize("symbol", ["SPY", "QQQ", "NVDA", "MSFT"])
+@pytest.mark.parametrize(
+    "polled_at",
+    [
+        _et(2026, 12, 7, 4, 0, 30),  # the first pre-market minute
+        _et(2026, 12, 7, 10, 0, 0),
+        _et(2026, 12, 7, 18, 30, 0),
+        _et(2026, 12, 7, 19, 59, 30),
+        # Floored with the 1 s close-stamp offset into the 20:00 bucket, the
+        # last one the window keeps, as it did before 23/5.
+        _et(2026, 12, 7, 20, 0, 30),
+    ],
+)
+def test_extended_session_print_is_stored(monkeypatch, symbol, polled_at):
+    e, written = _engine(monkeypatch, symbol)
+    e._store_underlying(_poll(polled_at, close=665.0))
+    assert len(written) == 1
+    assert written[0]["symbol"] == symbol
+    assert e.latest_underlying_price == 665.0
+
+
+def test_stock_window_reads_utc_buckets(monkeypatch):
+    # ThetaData hands bars over in UTC. 05:00:30Z is 00:00:30 EST, overnight;
+    # 09:00:30Z is 04:00:30 EST, the pre-market.
+    e, written = _engine(monkeypatch, "SPY")
+    e._store_underlying(_poll(datetime(2026, 12, 7, 5, 0, 30, tzinfo=timezone.utc)))
+    assert written == []
+    e._store_underlying(_poll(datetime(2026, 12, 7, 9, 0, 30, tzinfo=timezone.utc)))
+    assert len(written) == 1
+
+
+class _Log:
+    """Collects INFO lines; every other level is a no-op."""
+
+    def __init__(self):
+        self.lines: list = []
+
+    def info(self, msg, *args):
+        self.lines.append(msg % args)
+
+    def __getattr__(self, _name):
+        return lambda *a, **k: None
+
+
+def test_dropped_overnight_print_is_logged_once_a_night(monkeypatch):
+    log = _Log()
+    monkeypatch.setattr(main_engine, "logger", log)
+    e, written = _engine(monkeypatch, "SPY")
+
+    # Monday 21:00 to Tuesday 04:00 is one night: one line, not one a poll.
+    e._store_underlying(_poll(_et(2026, 12, 7, 21, 0, 30), close=665.0))
+    e._store_underlying(_poll(_et(2026, 12, 7, 23, 30, 0), close=665.5))
+    e._store_underlying(_poll(_et(2026, 12, 8, 3, 0, 0), close=666.0))
+    assert len(log.lines) == 1
+    assert log.lines[0].startswith("SPY: not storing the 2026-12-07 21:00 ET print")
+
+    # Tuesday night is the next one.
+    e._store_underlying(_poll(_et(2026, 12, 8, 22, 0, 0), close=667.0))
+    assert len(log.lines) == 2
+    assert written == []
 
 
 # ---------------------------------------------------------------------------
