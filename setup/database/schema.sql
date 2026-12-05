@@ -2179,10 +2179,13 @@ CREATE INDEX IF NOT EXISTS idx_playbook_pattern_stats_source
 --
 -- outcome: pending until graded, then target_hit | stop_hit | time_exit,
 -- or no_fill | no_data | unresolved | off_session | mispriced (not counted).
--- r_multiple: the result in units of the Card's risk (entry to stop).
+-- r_multiple: the result in units of the Card's risk (entry to stop); for a
+-- Card whose stop is a loss on its option, in units of the premium at risk.
 -- prior_move_pct: how far price had already moved the Card's way in the 30
 -- minutes before it. is_repeat: a Card re-issued while the same idea was
--- still live; the record counts the idea once.
+-- still live; the record counts the idea once. payload: the Card a held-back
+-- idea would have printed (a published Card's is in signal_action_cards); a
+-- premium-stop Card is graded on its option, which takes the Card's legs.
 -- ---------------------------------------------------------------------------
 CREATE TABLE IF NOT EXISTS playbook_card_outcomes (
     id                BIGSERIAL PRIMARY KEY,
@@ -2209,8 +2212,11 @@ CREATE TABLE IF NOT EXISTS playbook_card_outcomes (
     mae_pct           DOUBLE PRECISION,
     r_multiple        DOUBLE PRECISION,
     graded_at         TIMESTAMPTZ,
-    created_at        TIMESTAMPTZ      NOT NULL DEFAULT NOW()
+    created_at        TIMESTAMPTZ      NOT NULL DEFAULT NOW(),
+    payload           JSONB
 );
+
+ALTER TABLE playbook_card_outcomes ADD COLUMN IF NOT EXISTS payload JSONB;
 
 -- A held-back idea is written once per cycle that produces it; this keeps a
 -- retried write from recording it twice.

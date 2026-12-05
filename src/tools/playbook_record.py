@@ -170,6 +170,9 @@ def report(conn, *, days: int, symbol: Optional[str]) -> str:
         "  -1 = full stop). moved: how far price had already gone the Card's way in the",
         "  30 minutes before it. status: proven/positive = lower bar, lagging = higher",
         "  bar, paused = no Cards (still graded), learning = too few ideas to judge.",
+        "  A Card whose stop is a loss on its option ('-50% premium') is graded on that",
+        "  option's own quotes: R is what the option made or lost, in units of the",
+        "  premium it risked. no data: its option couldn't be priced.",
         "  mispriced: an at-market Card that quoted a price nobody traded (the API",
         "  quoted VWAP as the price until 2026-09-24).",
     ]

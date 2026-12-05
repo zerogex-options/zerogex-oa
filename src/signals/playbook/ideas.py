@@ -22,6 +22,7 @@ the writer skips, so the signal cycle never breaks.
 
 from __future__ import annotations
 
+import json
 import logging
 import time
 from datetime import datetime
@@ -232,8 +233,8 @@ INSERT_HELD_BACK_SQL = """
     INSERT INTO playbook_card_outcomes
         (card_id, underlying, pattern, action, tier, direction, confidence,
          issued_at, held_back_reason, entry_price, entry_trigger,
-         target_price, stop_price, max_hold_minutes, outcome)
-    VALUES (NULL, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, 'pending')
+         target_price, stop_price, max_hold_minutes, outcome, payload)
+    VALUES (NULL, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, 'pending', %s::jsonb)
     ON CONFLICT DO NOTHING
 """
 
@@ -241,8 +242,9 @@ INSERT_HELD_BACK_SQL = """
 def insert_held_back_idea_sync(conn, card: dict[str, Any], reason: str) -> None:
     """Record an idea the adaptive gate held back, so the grader grades it.
 
-    This is what lets a paused pattern earn its way back. Best-effort; never
-    raises.
+    This is what lets a paused pattern earn its way back. The Card itself is
+    kept too: a premium-stop Card is graded on its option, which takes its
+    legs. Best-effort; never raises.
     """
     global _last_write_warning
     if conn is None or not card or not outcomes_table_available():
@@ -270,6 +272,7 @@ def insert_held_back_idea_sync(conn, card: dict[str, Any], reason: str) -> None:
                 levels["target_price"],
                 levels["stop_price"],
                 levels["max_hold_minutes"],
+                json.dumps(card, default=str),
             ),
         )
         conn.commit()

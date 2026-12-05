@@ -16,6 +16,11 @@ stop, or its hold window runs out, the row is graded:
   A target hit scores its reward-to-risk (capped at 5), a stop hit -1, a time
   exit wherever price ended, clipped to [-1, reward-to-risk]. A Card with no
   price stop is scored against its target distance instead.
+* A Card whose stop is a loss on its option ("<signal event> or -50% premium")
+  is graded on that option instead (:func:`grade_premium_idea`): stopped out
+  when the position's premium falls that far, R in units of the premium at
+  risk. Scored against the target alone, those Cards could never lose. When
+  the option can't be priced they are ``no_data``, which doesn't count.
 * ``prior_move_pct``: how far price had already moved the Card's way in the
   30 minutes before it, the lateness read.
 * ``is_repeat``: a published Card issued while an earlier Card from the same
@@ -44,21 +49,24 @@ from __future__ import annotations
 import argparse
 import json
 import logging
+import re
 import sys
 import time
 from bisect import bisect_left, bisect_right
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
-from typing import Any, Optional, Sequence
+from typing import Any, Callable, Optional, Sequence
 
 import pytz
 
 from src import config
 from src.market_calendar import in_regular_session, regular_session_close
-from src.signals.playbook import ideas
+from src.signals.playbook import ideas, option_marks
 from src.signals.playbook.backtest import (
     _IMMEDIATE_TRIGGERS,
     CardRow,
+    _hit_target,
+    _signed_excursion,
     compute_outcome,
     fetch_quotes,
 )
@@ -83,6 +91,10 @@ _IN_PROCESS_DAYS = 5
 # minutes of it, give or take this fraction of price.
 _QUOTE_WINDOW_MINUTES = 2
 _QUOTE_TOLERANCE = 0.0005
+# A premium stop, as the patterns name it: "vcf_sign_flip_or_-50pct_premium".
+_PREMIUM_STOP_RE = re.compile(r"-(\d+(?:\.\d+)?)pct_premium")
+# The position's cost is its mark within this many minutes of opening.
+_ENTRY_MARK_MINUTES = 5
 
 
 @dataclass
@@ -101,6 +113,18 @@ class Idea:
     target_price: Optional[float]
     stop_price: Optional[float]
     max_hold_minutes: Optional[int]
+    # The Card as printed (its legs and stop); None for a held-back idea
+    # recorded before playbook_card_outcomes kept one.
+    payload: Optional[dict] = None
+
+
+@dataclass(frozen=True)
+class PremiumStop:
+    """A stop on the option, not the underlying: the position is out when its
+    premium has lost ``loss_frac`` of what it cost."""
+
+    legs: tuple
+    loss_frac: float
 
 
 @dataclass
@@ -302,6 +326,200 @@ def grade_idea(
 
 
 # ---------------------------------------------------------------------------
+# Premium stops: graded on the option
+# ---------------------------------------------------------------------------
+
+
+def premium_stop(payload: Optional[dict]) -> Optional[PremiumStop]:
+    """The premium stop a Card prints, or None.
+
+    overnight_trap_continuation, positioning_trap_squeeze,
+    skew_inversion_reversal, vanna_charm_glide and gex_gradient_trend stop out
+    on "<signal event> or -40..60% premium" and print no stop price. Only the
+    premium half is graded: the signal-event half isn't modeled (it can only
+    close a trade sooner).
+    """
+    if not isinstance(payload, dict):
+        return None
+    stop, legs = payload.get("stop"), payload.get("legs")
+    if not isinstance(stop, dict) or not isinstance(legs, list) or not legs:
+        return None
+    match = _PREMIUM_STOP_RE.search(str(stop.get("level_name") or ""))
+    if match is None:
+        return None
+    loss = float(match.group(1)) / 100.0
+    if not 0.0 < loss < 1.0:
+        return None
+    return PremiumStop(legs=tuple(legs), loss_frac=loss)
+
+
+def premium_fill_at(
+    idea: Idea, bars: Sequence[tuple], times: Sequence[datetime], until: datetime
+) -> Optional[datetime]:
+    """When the Card's option position opens, or None if not by ``until``.
+
+    At once for an at-market or at-close entry; at the next session's first
+    bar for ``at_open_next``; for a touch or break, the first regular-session
+    bar that trades through the entry.
+    """
+    trigger = (idea.entry_trigger or "").strip().lower()
+    if trigger in _IMMEDIATE_TRIGGERS:
+        return idea.issued_at
+    if trigger == "at_open_next":
+        issued_day = idea.issued_at.astimezone(_ET).date()
+        issued_in_session = in_regular_session(idea.issued_at)
+        for bar in bars[bisect_right(times, idea.issued_at) : bisect_right(times, until)]:
+            ts = bar[0]
+            if not in_regular_session(ts):
+                continue
+            if issued_in_session and ts.astimezone(_ET).date() == issued_day:
+                continue
+            return ts
+        return None
+    entry = idea.entry_price or 0.0
+    for bar in bars[bisect_left(times, idea.issued_at) : bisect_right(times, until)]:
+        if in_regular_session(bar[0]) and float(bar[3]) <= entry <= float(bar[2]):
+            return bar[0]
+    return None
+
+
+def _entry_mark(
+    marks: Sequence[tuple], mark_times: Sequence[datetime], at: datetime
+) -> Optional[tuple]:
+    """The first mark at or after ``at``, else the last one before it, within
+    ``_ENTRY_MARK_MINUTES``."""
+    window = timedelta(minutes=_ENTRY_MARK_MINUTES)
+    i = bisect_left(mark_times, at)
+    if i < len(marks) and marks[i][0] - at <= window:
+        return marks[i]
+    if i > 0 and at - marks[i - 1][0] <= window:
+        return marks[i - 1]
+    return None
+
+
+def grade_premium_idea(
+    idea: Idea,
+    stop: PremiumStop,
+    bars: Sequence[tuple],
+    times: Sequence[datetime],
+    now: datetime,
+    load_marks: Callable[[datetime, datetime], Optional[Sequence[tuple]]],
+) -> Optional[Grade]:
+    """Grade a Card whose stop is a loss on its option, on that option.
+
+    The target is still a price on the underlying, where the Card takes
+    profit; the stop is the position's premium falling ``stop.loss_frac``
+    below what it cost. ``load_marks(opened, until)`` gives the position's net
+    premium minute by minute (:func:`option_marks.position_marks`), or None
+    when the option can't be priced: the idea is then ``no_data`` once its
+    hold is over, not scored against its target alone. R is in units of the
+    premium at risk: -1 at the stop; a target or time exit scores what the
+    option made or lost by then, so a target reached too slowly to beat time
+    decay scores below zero. Only regular-session bars count: the option
+    can't be traded outside them.
+    """
+    if idea.direction not in ("bullish", "bearish"):
+        return Grade(outcome="unresolved")
+    entry = idea.entry_price
+    hold = effective_hold_minutes(idea.tier, idea.issued_at, idea.max_hold_minutes)
+    if entry is None or entry <= 0 or hold <= 0:
+        return Grade(outcome="no_data")
+    if quoted_off_market(idea, bars, times):
+        return Grade(outcome="mispriced")
+    target = idea.target_price
+    if target is None or not valid_geometry(idea.direction, entry, target, None):
+        return Grade(outcome="unresolved")
+
+    deadline = idea.issued_at + timedelta(minutes=hold)
+    until = min(deadline, now)
+    settled = now >= deadline + timedelta(minutes=_SETTLE_MINUTES)
+    prior = prior_move_pct(bars, times, idea.issued_at, idea.direction)
+    opened = premium_fill_at(idea, bars, times, until)
+    if opened is None:
+        return Grade(outcome="no_fill", prior_move_pct=prior) if settled else None
+    marks = [m for m in load_marks(opened, until) or [] if m[0] <= until]
+    mark_times = [m[0] for m in marks]
+    first = _entry_mark(marks, mark_times, opened)
+    if first is None or first[1] <= 0:
+        return Grade(outcome="no_data", prior_move_pct=prior) if settled else None
+    cost = first[1]
+    risk = stop.loss_frac * cost
+    floor = cost - risk
+
+    outcome: Optional[str] = None
+    resolved_at: Optional[datetime] = None
+    exit_mark = cost
+    exit_price: Optional[float] = None
+    mfe = mae = 0.0
+    j = bisect_right(mark_times, first[0])
+    minute = timedelta(minutes=1)
+    held = bars[bisect_left(times, opened) : bisect_right(times, until)]
+    for ts, _open, high, low, close in held:
+        if not in_regular_session(ts):
+            continue
+        favorable, adverse = (high, low) if idea.direction == "bullish" else (low, high)
+        mfe = max(mfe, _signed_excursion(idea.direction, entry, float(favorable)))
+        mae = min(mae, _signed_excursion(idea.direction, entry, float(adverse)))
+        exit_price = float(close)
+        # This minute's marks come before its bar, so a stop and a target in
+        # the same minute resolve to the stop, as compute_outcome does.
+        while j < len(marks) and marks[j][0] < ts + minute:
+            exit_mark = marks[j][1]
+            if exit_mark <= floor:
+                outcome, resolved_at = "stop_hit", marks[j][0]
+                break
+            j += 1
+        if outcome is not None:
+            break
+        if _hit_target(idea.direction, target, float(high), float(low)):
+            outcome, resolved_at, exit_price = "target_hit", ts, target
+            break
+    if outcome is None:
+        if not settled:
+            return None
+        outcome, resolved_at = "time_exit", deadline
+        k = bisect_right(mark_times, deadline) - 1
+        if k >= 0 and marks[k][0] >= first[0]:
+            exit_mark = marks[k][1]
+    r = -1.0 if outcome == "stop_hit" else (exit_mark - cost) / risk
+    return Grade(
+        outcome=outcome,
+        resolved_at=resolved_at,
+        exit_price=exit_price,
+        mfe_pct=round(mfe, 6),
+        mae_pct=round(mae, 6),
+        r_multiple=max(-1.0, min(_MAX_REWARD_R, r)),
+        prior_move_pct=prior,
+    )
+
+
+def grade_one(
+    conn, idea: Idea, bars: Sequence[tuple], times: Sequence[datetime], now: datetime
+) -> Optional[Grade]:
+    """Grade ``idea`` the way its stop calls for: on the option for a premium
+    stop, on the underlying otherwise."""
+    if idea.stop_price is None:
+        stop = premium_stop(idea.payload)
+        if stop is not None:
+            return grade_premium_idea(
+                idea,
+                stop,
+                bars,
+                times,
+                now,
+                lambda opened, until: option_marks.position_marks(
+                    conn, idea.underlying, stop.legs, start=opened, end=until
+                ),
+            )
+        if idea.payload is None and idea.target_price is not None:
+            # A held-back idea recorded before its Card was kept, with no price
+            # stop: only the premium-stop patterns print none, and without the
+            # Card's legs its option can't be priced.
+            return Grade(outcome="no_data")
+    return grade_idea(idea, bars, times, now)
+
+
+# ---------------------------------------------------------------------------
 # Database
 # ---------------------------------------------------------------------------
 
@@ -417,11 +635,13 @@ def _load_pending(conn, underlying: str) -> list[Idea]:
     cur = conn.cursor()
     cur.execute(
         """
-        SELECT id, pattern, action, tier, direction, issued_at, entry_price,
-               entry_trigger, target_price, stop_price, max_hold_minutes
-        FROM playbook_card_outcomes
-        WHERE underlying = %s AND outcome = 'pending'
-        ORDER BY issued_at ASC
+        SELECT o.id, o.pattern, o.action, o.tier, o.direction, o.issued_at,
+               o.entry_price, o.entry_trigger, o.target_price, o.stop_price,
+               o.max_hold_minutes, COALESCE(o.payload, c.payload)
+        FROM playbook_card_outcomes o
+        LEFT JOIN signal_action_cards c ON c.id = o.card_id
+        WHERE o.underlying = %s AND o.outcome = 'pending'
+        ORDER BY o.issued_at ASC
         """,
         (underlying,),
     )
@@ -439,6 +659,7 @@ def _load_pending(conn, underlying: str) -> list[Idea]:
             target_price=float(r[8]) if r[8] is not None else None,
             stop_price=float(r[9]) if r[9] is not None else None,
             max_hold_minutes=int(r[10]) if r[10] is not None else None,
+            payload=_payload_dict(r[11]) if r[11] is not None else None,
         )
         for r in cur.fetchall()
     ]
@@ -459,7 +680,7 @@ def grade_pending(conn, underlying: str, now: Optional[datetime] = None) -> dict
     times = [b[0] for b in bars]
     cur = conn.cursor()
     for idea in pending:
-        grade = grade_idea(idea, bars, times, now)
+        grade = grade_one(conn, idea, bars, times, now)
         if grade is None:
             counts["still_live"] = counts.get("still_live", 0) + 1
             continue
@@ -507,6 +728,27 @@ def clear_published_grades(conn, underlying: str, since: datetime) -> int:
     return removed
 
 
+def reset_held_back_grades(conn, underlying: str, since: datetime) -> int:
+    """Set the held-back ideas since ``since`` back to pending, so the next
+    pass regrades them with the current rules. They exist only in this table,
+    so unlike published Cards they are reset, not deleted."""
+    cur = conn.cursor()
+    cur.execute(
+        """
+        UPDATE playbook_card_outcomes
+        SET outcome = 'pending', resolved_at = NULL, exit_price = NULL,
+            mfe_pct = NULL, mae_pct = NULL, r_multiple = NULL,
+            prior_move_pct = NULL, graded_at = NULL
+        WHERE underlying = %s AND card_id IS NULL AND issued_at >= %s
+          AND outcome <> 'pending'
+        """,
+        (underlying, since),
+    )
+    reset = cur.rowcount or 0
+    conn.commit()
+    return reset
+
+
 def run(
     conn,
     underlying: str,
@@ -517,14 +759,16 @@ def run(
 ) -> dict[str, int]:
     """Sync the last ``days`` of published Cards, then grade what's pending.
 
-    ``rebuild`` first clears those Cards' existing grades, for when the
-    grading rules themselves have changed.
+    ``rebuild`` first clears those Cards' existing grades and sets the
+    held-back ideas back to pending, for when the grading rules themselves
+    have changed.
     """
     now = now or datetime.now(timezone.utc)
     since = now - timedelta(days=days)
     out: dict[str, int] = {}
     if rebuild:
         out["cleared"] = clear_published_grades(conn, underlying, since)
+        out["reset"] = reset_held_back_grades(conn, underlying, since)
     out["added"] = sync_published_cards(conn, underlying, since)
     out.update(grade_pending(conn, underlying, now))
     return out
@@ -595,7 +839,7 @@ def main(argv: Optional[list[str]] = None) -> int:
     parser.add_argument(
         "--rebuild",
         action="store_true",
-        help="regrade published Cards from scratch (after a change to the grading rules)",
+        help="regrade every Card and held-back idea from scratch (after a grading rule change)",
     )
     args = parser.parse_args(argv)
 

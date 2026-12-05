@@ -64,10 +64,26 @@ stop `premium_pct` but set it to the wall price the catalog names, and the Card
 page shows it as the stop, so it is graded as that price (a value too far from
 the entry to be an underlying price is ignored).
 
+Five patterns print no stop price at all: `overnight_trap_continuation`,
+`positioning_trap_squeeze`, `skew_inversion_reversal`, `vanna_charm_glide` and
+`gex_gradient_trend` stop out on "<signal event> or -40..60% premium". Scored
+against their target alone they could not lose (145 graded ideas, 0 losses,
+2026-09-28 to 2026-12-04), and the bar rated them proven. They are graded on
+the option instead (`grade_premium_idea`, `option_marks.py`): the Card's legs
+are fitted onto the contracts the chain listed when the position opened
+(`tradeworkz.chain.fit_legs_to_chain`), each contract is marked from its
+1-minute quotes (`option_chains`, then `option_chains_archive` past the hot
+table's retention), and the position is stopped out when its net premium falls
+that far below what it cost. The target is still the price the Card printed.
+The signal-event half of the stop isn't modeled; it can only close a trade
+sooner. An option that can't be priced is `no_data`, not a target-only grade.
+A held-back idea keeps the Card it would have printed (`payload`) so its option
+can be priced too.
+
 | Column | Meaning |
 |---|---|
 | `outcome` | `target_hit`, `stop_hit`, `time_exit` (graded); `no_fill`, `no_data`, `unresolved`, `off_session`, `mispriced` (not counted). `mispriced` is an at-market Card whose quoted price was outside what traded within two minutes of it: every Card the API built before 2026-09-24 quoted VWAP as the price, and grading those would blame the patterns for that bug. |
-| `r_multiple` | Result in units of the Card's risk (entry to stop): target = reward/risk (capped at 5), stop = -1, time exit = where price ended, clipped. No price stop: the target distance is the unit. |
+| `r_multiple` | Result in units of the Card's risk (entry to stop): target = reward/risk (capped at 5), stop = -1, time exit = where price ended, clipped. A premium stop: what the option made or lost, in units of the premium at risk (a target reached too slowly to beat time decay scores below zero). No stop of either kind: the target distance is the unit. |
 | `prior_move_pct` | How far price had already moved the Card's way in the 30 minutes before it. The lateness read. |
 | `is_repeat` | A Card issued while the same pattern's same-direction Card was still inside its hold window. Counted once, as the idea. |
 
@@ -111,8 +127,8 @@ expected result climbs and the bar comes down.
 
 | Command | What it does |
 |---|---|
-| `make schema-apply` | Creates `playbook_card_outcomes` (before restarting services). |
-| `make playbook-grade` | Grades the lookback of existing Cards. Safe to re-run. `REBUILD=1` regrades published Cards from scratch after a change to the grading rules; ideas the gate held back are kept. |
+| `make schema-apply` | Creates `playbook_card_outcomes` and adds any column it lacks, such as `payload` (before restarting services). |
+| `make playbook-grade` | Grades the lookback of existing Cards. Safe to re-run. `REBUILD=1` regrades from scratch after a change to the grading rules: published Cards are rebuilt from `signal_action_cards`, and ideas the gate held back are kept and set back to pending. |
 | `make playbook-record` | Read-only report: per pattern, symbol and direction, graded ideas, won/lost/flat, average R, how far price had already moved, repeats, held-back ideas, and the status and bar the gate applies now. Also compares first Cards with re-issued ones. `DAYS=30 SYMBOL=SPY` to narrow. |
 
 Switches (`.env`, then restart the signals and API services):
@@ -128,10 +144,11 @@ and the signal cycle never breaks.
 
 ## Limits
 
-* **Underlying, not option P&L.** Grades read the underlying's path against
-  the Card's own levels. A long 0DTE option that goes nowhere loses premium;
-  the friction charge stands in for that. `make pattern-calibration-explain`
-  still measures real option P&L per pattern.
+* **Underlying, not option P&L**, except for the premium-stop patterns above.
+  Grades read the underlying's path against the Card's own levels. A long 0DTE
+  option that goes nowhere loses premium; the friction charge stands in for
+  that. `make pattern-calibration-explain` still measures real option P&L per
+  pattern.
 * **Non-directional Cards are not graded** (premium-selling structures with no
   price stop). They keep the flat 0.25 floor.
 * **Lateness is measured, not gated.** `prior_move_pct` shows which patterns
