@@ -102,10 +102,14 @@ WHAT YOU ARE GIVEN
    attached to the post shows (all expirations), and "regime" is the regime
    that image shows ("positive": spot above the gamma flip, dealers long
    gamma; "negative": below it, dealers short gamma; "neutral": sitting right
-   on the flip).  Price action: prior_close, change_vs_prior_close_pct,
-   session_open, session_high, session_low and momentum.  "display" has each
-   of those numbers written the way the post writes them.  On the Morning
-   Read, "zero_dte" has the put wall, call wall and gamma flip from today's
+   on the flip).  When gamma_flip is null, no flip sits near spot, and the
+   regime is the sign of net_gex, which is dealer gamma at spot: "positive"
+   means dealers are long gamma there, "negative" short.  "unresolved" means
+   the image had neither a flip nor net_gex, so the regime isn't known.
+   Price action: prior_close, change_vs_prior_close_pct, session_open,
+   session_high, session_low and momentum.  "display" has each of those
+   numbers written the way the post writes them.  On the Morning Read,
+   "zero_dte" has the put wall, call wall and gamma flip from today's
    expiring options alone (0DTE); it is null when there are none.  On the
    close post, "level_history" says how the walls and the flip moved during
    the session and what price did at each one.
@@ -118,7 +122,10 @@ WHAT TO WRITE
   two levels that matter, not all of them.  Explain the regime in plain
   words: above the gamma flip dealers are long gamma and their hedging tends
   to damp moves; below it they are short gamma and their hedging tends to add
-  to them.
+  to them.  When gamma_flip is null, say which way dealers lean from
+  "regime" (long gamma for "positive", short for "negative"), and don't say
+  price is above or below the gamma flip: there isn't one near it.  When
+  "regime" is "unresolved", don't call the regime either way.
 * "bottom_line": one to three sentences with the takeaway.  An opinion is
   fine; a trade call is not.  Don't start it with "Bottom line", that label
   is added for you.
@@ -249,8 +256,9 @@ class SymbolInput:
     put_wall: float | None = None
     max_pain: float | None = None
     net_gex: float | None = None
-    # The regime the attached card shows (spot vs the flip): "positive",
-    # "negative", "neutral" (on the flip) or "unresolved".
+    # The regime the attached card shows: spot vs the flip, or with no flip,
+    # the sign of net GEX at spot.  "positive", "negative", "neutral" (on the
+    # flip) or "unresolved" (neither a flip nor net GEX at spot).
     regime: str | None = None
     momentum_label: str | None = None  # e.g. "down on the day, pressing session lows"
     vwap: float | None = None
@@ -1117,7 +1125,11 @@ List a problem for each of these you find:
    written as a different strike is a problem.
 4. A regime claim the data contradicts: above the gamma flip is positive
    gamma (dealers long gamma), below it is negative gamma (dealers short
-   gamma), and "regime" is what the attached image shows.
+   gamma), and "regime" is what the attached image shows.  When gamma_flip
+   is null, no flip sits near spot and the regime is the sign of net_gex
+   (dealer gamma at spot), so saying price is above or below the gamma flip
+   is a problem (a 0DTE flip from "zero_dte" is a separate level).  With
+   "unresolved", no regime claim is supported.
 5. On the close post, the top-level levels are the next session's map (the
    day's 0DTE options expired at the bell and the chain re-priced).  A
    sentence that has today's tape reacting to a level that appears only
